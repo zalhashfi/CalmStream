@@ -143,13 +143,13 @@ fn run_harness(sub: &str, args: &[String]) -> Result<(), String> {
     let dc = round2(t.dc_dbfs);
     if opts.json {
         println!(
-            "{{\"peak_dbfs\":{peak:.2},\"truepeak_dbtp\":{truepeak:.2},\"gain_reduction_db\":{gr:.2},\"nan_sanitized\":{},\"dc_dbfs\":{dc:.2}}}",
-            t.nan_sanitized
+            "{{\"peak_dbfs\":{peak:.2},\"truepeak_dbtp\":{truepeak:.2},\"gain_reduction_db\":{gr:.2},\"nan_sanitized\":{},\"dc_dbfs\":{dc:.2},\"thermal_guard_active\":{}}}",
+            t.nan_sanitized, t.thermal_guard_active
         );
     } else {
         println!(
-            "ok peak={peak:.2} truepeak={truepeak:.2} gr={gr:.2} nan={} dc={dc:.2}",
-            t.nan_sanitized
+            "ok peak={peak:.2} truepeak={truepeak:.2} gr={gr:.2} nan={} dc={dc:.2} thermal={}",
+            t.nan_sanitized, t.thermal_guard_active
         );
     }
     Ok(())

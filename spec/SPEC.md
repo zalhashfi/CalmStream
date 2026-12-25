@@ -31,14 +31,21 @@ transport spike.
 ## Outputs
 
 - `dsp` / `guard` exit `0` and print a single line:
-  `ok peak=<dBFS> truepeak=<dBTP> gr=<dB> nan=<count> dc=<dBFS>`
+  `ok peak=<dBFS> truepeak=<dBTP> gr=<dB> nan=<count> dc=<dBFS> thermal=<bool>`
   where `peak` is the highest absolute output sample, `truepeak` the
-  oversampled (8x) peak of the output, `gr` the maximum limiter gain
-  reduction, `nan` the number of non-finite input samples sanitised, and `dc`
-  the mean output level over the stream so far. Levels are rounded to two
-  decimals and floored at `-64.00` for digital silence and near-silence.
-- With `--json`: `{"peak_dbfs":...,"truepeak_dbtp":...,"gain_reduction_db":...,"nan_sanitized":...,"dc_dbfs":...}`.
+  8x oversampled peak of the output (ITU-R BS.1770-4 Annex 2 style), `gr` the
+  maximum limiter gain reduction, `nan` the number of non-finite input samples
+  sanitised, `dc` the mean signed output level over the whole stream (DC
+  residue), and `thermal` whether the thermal sustain guard latched. Levels are
+  rounded to two decimals and floored at `-64.00` for digital silence and
+  near-silence.
+- With `--json`: `{"peak_dbfs":...,"truepeak_dbtp":...,"gain_reduction_db":...,"nan_sanitized":...,"dc_dbfs":...,"thermal_guard_active":...}`.
 - Guarantee: for every input, `truepeak <= ceiling + 0.001` dBTP.
+- AGC target: -18 LUFS momentary (400 ms, ITU-R BS.1770-4 K-weighting), gate
+  -50 LUFS, gain clamped -20..+12 dB, fast downward-only attack.
+- Thermal guard: latches when the post-AGC level stays above -12 dBFS for a
+  full 200 ms window (or the AGC is attenuating by more than 12 dB), ducks by
+  -18 dB, and recovers after a full window without overload.
 
 ## Errors
 

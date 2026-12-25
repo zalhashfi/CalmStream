@@ -5,7 +5,8 @@ edition.workspace = true
 license.workspace = true
 description = "Speaker-protection DSP chain for CalmStream (pure Rust, real-time safe)"
 
-# Zero dependencies on purpose: the chain is real-time safe, allocation-free
-# in process_block, and must stay auditable. ponytail: add ebur128-stream only
-# when AGC's momentary loudness window needs LUFS-grade accuracy in M1.5.
+# Real-time safe: process_block does no allocation after construction.
+# `truepeak` = 8x oversampled Kaiser-FIR lookahead limiter (ITU-R BS.1770-4
+# Annex 2 style).
 [dependencies]
+truepeak = "=0.1.1"

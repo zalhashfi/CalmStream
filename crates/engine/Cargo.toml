@@ -1,0 +1,11 @@
+[package]
+name = "calmstream-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CalmStream audio transport engine (capture, Opus, UDP, jitter, DSP)"
+
+# Stub until the M1 transport spike. The crate exists so the workspace member
+# layout from .planning/PROJECT.md D1 is real from day one.
+[dependencies]
+calmstream-dsp = { path = "../dsp" }

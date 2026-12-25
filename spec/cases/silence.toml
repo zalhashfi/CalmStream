@@ -1,0 +1,5 @@
+bin.name = "calmstream"
+args = ["dsp", "silence.wav", "out.wav", "--ceiling", "-1.0"]
+status.code = 0
+fs.sandbox = true
+fs.base = "shared"

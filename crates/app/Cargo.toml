@@ -1,0 +1,10 @@
+[package]
+name = "calmstream-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CalmStream desktop UI (egui/eframe) — M2"
+
+# Stub: the M2 UI crate so the workspace member layout is real from day one.
+[dependencies]
+calmstream-engine = { path = "../engine" }

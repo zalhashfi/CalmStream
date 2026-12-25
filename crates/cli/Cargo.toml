@@ -1,0 +1,13 @@
+[package]
+name = "calmstream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CalmStream CLI: LAN audio relay with speaker protection"
+
+[[bin]]
+name = "calmstream"
+path = "src/main.rs"
+
+[dependencies]
+calmstream-dsp = { path = "../dsp" }

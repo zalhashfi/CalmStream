@@ -1,0 +1,11 @@
+[package]
+name = "calmstream-dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Speaker-protection DSP chain for CalmStream (pure Rust, real-time safe)"
+
+# Zero dependencies on purpose: the chain is real-time safe, allocation-free
+# in process_block, and must stay auditable. ponytail: add ebur128-stream only
+# when AGC's momentary loudness window needs LUFS-grade accuracy in M1.5.
+[dependencies]

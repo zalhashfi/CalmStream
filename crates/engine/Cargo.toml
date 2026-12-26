@@ -5,7 +5,8 @@ edition.workspace = true
 license.workspace = true
 description = "CalmStream audio transport engine (capture, Opus, UDP, jitter, DSP)"
 
-# Stub until the M1 transport spike. The crate exists so the workspace member
-# layout from .planning/PROJECT.md D1 is real from day one.
+# Transport primitives that build anywhere (no CMake/hardware): wire framing,
+# jitter buffer, UDP. Capture/Opus/rubato land when the host has cmake,
+# pkg-config and pactl.
 [dependencies]
 calmstream-dsp = { path = "../dsp" }

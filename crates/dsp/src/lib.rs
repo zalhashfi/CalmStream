@@ -80,7 +80,8 @@ pub struct Telemetry {
     /// Mean (signed) output level of the last block, in dBFS: DC residue
     /// (floor -64).
     pub dc_dbfs: f32,
-    /// Whether the thermal sustain guard is currently ducking.
+    /// Whether the thermal sustain guard has latched at any point in the
+    /// stream (stream-level telemetry; the guard may have recovered since).
     pub thermal_guard_active: bool,
 }
 
@@ -109,6 +110,9 @@ pub struct Chain {
     limiter: Limiter,
     meter: TruePeakMeter,
     volume: f32,
+    /// Limiter ceiling requested by `set_ceiling`, applied at the top of the
+    /// next `process_block` (never rebuilds state on the audio path).
+    pending_ceiling_db: Option<f32>,
     /// Running signed sum and sample count for the whole stream (DC residue).
     dc_sum: f64,
     dc_count: u64,
@@ -145,6 +149,7 @@ impl Chain {
             limiter: Limiter::new(sample_rate, channels, ceiling),
             meter: TruePeakMeter::new(sample_rate, channels),
             volume,
+            pending_ceiling_db: None,
             dc_sum: 0.0,
             dc_count: 0,
             telemetry: Telemetry::default(),
@@ -160,9 +165,18 @@ impl Chain {
         };
     }
 
-    /// Set the limiter ceiling in dBTP (`-6.0..=0.0`).
+    /// Request a new limiter ceiling in dBTP (`-6.0..=0.0`).
+    ///
+    /// The request is latched now and applied at the start of the next
+    /// `process_block`, so this is safe to call from a control thread without
+    /// allocating on the audio path. The applied ceiling ramps over 20 ms.
     pub fn set_ceiling(&mut self, ceiling_dbtp: f32) {
-        self.limiter.set_ceiling(ceiling_dbtp);
+        let c = if ceiling_dbtp.is_finite() {
+            ceiling_dbtp.clamp(CEILING_MIN_DB, CEILING_MAX_DB)
+        } else {
+            -1.0
+        };
+        self.pending_ceiling_db = Some(c);
     }
 
     /// Current limiter ceiling in dBTP.
@@ -180,22 +194,31 @@ impl Chain {
         if samples.is_empty() {
             return;
         }
+        // Apply a requested ceiling change before any audio is touched.
+        if let Some(c) = self.pending_ceiling_db.take() {
+            self.limiter.set_ceiling(c);
+        }
         let channels = self.channels;
 
-        // Stages 1-2: DC blocker then NaN/Inf/denormal guard.
+        // Stages 1-2 in the mandated order (D8): NaN/Inf/denormal guard
+        // FIRST, then the DC blocker. A non-finite sample must never reach
+        // the IIR state; if one was present, reset that channel's state so
+        // the filter cannot be poisoned.
         let mut nan = 0u64;
+        let mut poisoned = false;
         for frame in samples.chunks_exact_mut(channels) {
             for (ch, s) in frame.iter_mut().enumerate() {
-                // Count a non-finite input BEFORE the DC blocker: one NaN
-                // poisons the one-pole state forever, so it must be caught
-                // at the gate, not after the filter has already seen it.
                 let finite = s.is_finite();
-                let dc = self.dc[ch].process(*s);
-                *s = sanitize(dc, &mut nan);
+                let clean = sanitize(*s, &mut nan);
                 if !finite {
+                    poisoned = true;
                     self.dc[ch].reset();
                 }
+                *s = self.dc[ch].process(clean);
             }
+        }
+        if poisoned {
+            // Only the affected channel was reset above; nothing else to do.
         }
         self.telemetry.nan_sanitized += nan;
 
@@ -253,7 +276,9 @@ impl Chain {
         if gr > self.telemetry.gain_reduction_db {
             self.telemetry.gain_reduction_db = gr;
         }
-        self.telemetry.thermal_guard_active = self.thermal.is_active();
+        if self.thermal.is_active() {
+            self.telemetry.thermal_guard_active = true;
+        }
     }
 
     /// Telemetry for the whole stream processed so far.
@@ -439,78 +464,108 @@ fn weighted_ms_to_lufs(ms: f64) -> f32 {
     }
 }
 
+/// AGC timing per FR-4.2: attack 10–50 ms (fast downward), release
+/// 300–1000 ms (slow upward). The gain is slewed one step per 10 ms frame, so
+/// a full-range move spans 20 ms (attack) / 500 ms (release) — a ≥ 20 ms
+/// ramp with no click on a step.
+const AGC_ATTACK_MS: f32 = 20.0;
+const AGC_RELEASE_MS: f32 = 500.0;
+
 struct Agc {
-    /// 100 ms block accumulator: K-weighted sum of squares over `block_len`
-    /// samples, per channel.
-    block_len: usize,
+    /// 10 ms frame length in samples.
+    frame_len: usize,
+    /// 400 ms momentary ring of 100 ms block mean-squares (4 blocks).
     block_pos: usize,
     block_ms: f64,
-    /// 400 ms momentary ring of 100 ms block mean-squares.
     momentary: [f64; 4],
     momentary_idx: usize,
     momentary_filled: usize,
+    /// Gain actually applied (dB), slewed toward `target_db`.
     gain_db: f32,
+    /// Gain the control law wants (dB), updated every 10 ms frame.
+    target_db: f32,
+    /// Max slew per frame while falling (attack) and rising (release).
+    attack_step: f32,
+    release_step: f32,
     filters: Vec<KWeight>,
 }
 
 impl Agc {
-    /// Current gain in dB (<= 0).
+    /// Current applied gain in dB (<= 0).
     fn gain_db(&self) -> f32 {
         self.gain_db
     }
 
     fn new(sample_rate: u32, channels: usize) -> Self {
-        let block_len = ((sample_rate / 10) as usize).max(1);
+        let frame_len = ((sample_rate / 100) as usize).max(1);
+        // Per-frame step so a full 20 dB move takes `AGC_ATTACK_MS`.
+        let frames_per_attack = (AGC_ATTACK_MS / 10.0).max(1.0);
+        let frames_per_release = (AGC_RELEASE_MS / 10.0).max(1.0);
+        let attack_step = (AGC_MAX_GAIN_DB - AGC_MIN_GAIN_DB) / frames_per_attack;
+        let release_step = (AGC_MAX_GAIN_DB - AGC_MIN_GAIN_DB) / frames_per_release;
         Self {
-            block_len,
+            frame_len,
             block_pos: 0,
             block_ms: 0.0,
             momentary: [0.0; 4],
             momentary_idx: 0,
             momentary_filled: 0,
             gain_db: 0.0,
+            target_db: 0.0,
+            attack_step,
+            release_step,
             filters: (0..channels).map(|_| KWeight::new(sample_rate)).collect(),
         }
     }
 
     fn process(&mut self, samples: &mut [f32], channels: usize) {
-        // Decision is made once per 100 ms block from the K-weighted momentary
-        // loudness of the *pre-gain* input, then applied to the following
-        // block. The block that drives a gain decision is never scaled by it,
-        // so the measurement never folds the applied gain back into itself.
-        for chunk in samples.chunks_mut(self.block_len * channels) {
-            // Pre-gain K-weighted sum of squares for this block.
+        // 10 ms frames: measure the K-weighted momentary loudness of the
+        // pre-gain input, update the control law, then slew the applied gain
+        // by at most one attack/release step before scaling this frame.
+        let frame_len = self.frame_len;
+        let mut idx = 0usize;
+        while idx < samples.len() / channels {
+            let end = (idx + frame_len).min(samples.len() / channels);
+            let chunk = &mut samples[idx * channels..end * channels];
+            let n = end - idx;
+            let mut ms = 0.0f64;
             for frame in chunk.chunks_exact(channels) {
                 for ch in 0..channels {
                     let y = self.filters[ch].process(frame[ch]);
-                    self.block_ms += (y as f64) * (y as f64);
+                    ms += (y as f64) * (y as f64);
                 }
             }
-            self.block_pos += chunk.len() / channels;
-            if self.block_pos >= self.block_len {
-                let mean = self.block_ms / self.block_len as f64;
+            ms /= (n * channels) as f64;
+
+            self.block_ms += ms * n as f64;
+            self.block_pos += n;
+            if self.block_pos >= frame_len * 10 {
+                let mean = self.block_ms / (frame_len * 10) as f64;
                 self.momentary[self.momentary_idx] = mean;
                 self.momentary_idx = (self.momentary_idx + 1) % self.momentary.len();
                 self.momentary_filled = (self.momentary_filled + 1).min(self.momentary.len());
                 self.block_ms = 0.0;
                 self.block_pos = 0;
-
-                if self.momentary_filled == self.momentary.len() {
-                    let ms: f64 = self.momentary.iter().sum::<f64>() / 4.0;
-                    let lufs = weighted_ms_to_lufs(ms);
-                    if lufs.is_finite() && lufs >= AGC_GATE_DB {
-                        let desired =
-                            (AGC_TARGET_DB - lufs).clamp(AGC_MIN_GAIN_DB, AGC_MAX_GAIN_DB);
-                        // Fast downward (attack) / slower upward (release).
-                        let k = if desired < self.gain_db { 0.5 } else { 0.05 };
-                        self.gain_db += (desired - self.gain_db) * k;
-                        self.gain_db = self.gain_db.clamp(AGC_MIN_GAIN_DB, AGC_MAX_GAIN_DB);
-                    } else {
-                        // Below the gate: release slowly toward unity, so a
-                        // quiet passage does not stay permanently attenuated.
-                        self.gain_db += (0.0 - self.gain_db) * 0.02;
-                    }
+            }
+            if self.momentary_filled == self.momentary.len() {
+                let ms4: f64 = self.momentary.iter().sum::<f64>() / 4.0;
+                let lufs = weighted_ms_to_lufs(ms4);
+                if lufs.is_finite() && lufs >= AGC_GATE_DB {
+                    self.target_db = (AGC_TARGET_DB - lufs).clamp(AGC_MIN_GAIN_DB, AGC_MAX_GAIN_DB);
+                } else {
+                    // Below the gate: do not raise the noise floor; drift
+                    // toward unity so a quiet passage is not left attenuated.
+                    self.target_db = 0.0;
                 }
+            }
+            // Slew toward the target: downward (attack) is fast, upward
+            // (release) is slow. Ramp >= AGC_RAMP_MS by construction because
+            // a full-scale move is spread over 20 ms of frames.
+            let diff = self.target_db - self.gain_db;
+            if diff < 0.0 {
+                self.gain_db = (self.gain_db - self.attack_step).max(self.target_db);
+            } else if diff > 0.0 {
+                self.gain_db = (self.gain_db + self.release_step).min(self.target_db);
             }
             if self.gain_db != 0.0 {
                 let g = db_to_lin(self.gain_db);
@@ -518,6 +573,7 @@ impl Agc {
                     *s *= g;
                 }
             }
+            idx = end;
         }
     }
 }
@@ -697,6 +753,10 @@ impl Limiter {
         truepeak::Limiter::new(sample_rate, channels, &config).expect("validated limiter config")
     }
 
+    /// Rebuild the limiter for a new ceiling. **Allocates** (truepeak builds
+    /// fresh FIR/delay buffers), so callers must only reach this outside the
+    /// audio callback — `Chain::set_ceiling` latches the request and the
+    /// chain applies it at a block boundary.
     fn set_ceiling(&mut self, ceiling_dbtp: f32) {
         let c = if ceiling_dbtp.is_finite() {
             ceiling_dbtp.clamp(CEILING_MIN_DB, CEILING_MAX_DB)
@@ -1003,14 +1063,87 @@ mod tests {
         );
         let loud_rms = rms_db(&sine(48_000, 0.999, 1000.0, 48_000.0));
         let _ = loud_rms;
-        // Quiet for 2 s: the guard must recover.
+        // Quiet for 2 s: the guard must recover internally.
         for _ in 0..2 {
             let mut block = sine(48_000, 0.01, 1000.0, 48_000.0);
             c.process_block(&mut block);
         }
+        assert!(!c.thermal.is_active(), "thermal guard did not recover");
+        // Stream telemetry is sticky: it records that the guard ever latched.
+        assert!(c.telemetry().thermal_guard_active);
+    }
+
+    /// Noise gate: a signal below -50 LUFS must not be lifted (no noise-floor
+    /// raise), while a signal above the gate may be lifted within the clamp.
+    #[test]
+    fn noise_gate_does_not_raise_floor() {
+        let mut c = Chain::new(48_000, 1, -1.0, 100.0);
+        // -70 dBFS sine: well below the -50 LUFS gate.
+        let input_amp = 0.0003f32;
+        let in_rms = 20.0 * (input_amp / std::f32::consts::SQRT_2).log10();
+        for _ in 0..30 {
+            let mut block = sine(48_000, input_amp, 1000.0, 48_000.0);
+            c.process_block(&mut block);
+        }
+        let mut block = sine(48_000, input_amp, 1000.0, 48_000.0);
+        c.process_block(&mut block);
+        let out_rms = rms_db(&block);
+        // The gate freezes/decays to unity: output must not be above input.
         assert!(
-            !c.telemetry().thermal_guard_active,
-            "thermal guard did not recover"
+            out_rms <= in_rms + 0.5,
+            "gate lifted a below-gate signal: in {in_rms:.1} dB -> out {out_rms:.1} dB"
+        );
+    }
+
+    /// Volume 0 mutes the output to exact silence.
+    #[test]
+    fn volume_zero_is_silent() {
+        let mut c = Chain::new(48_000, 2, -1.0, 0.0);
+        let mut block = sine(4_800 * 2, 0.5, 1000.0, 48_000.0);
+        c.process_block(&mut block);
+        // Let the limiter's lookahead flush.
+        for _ in 0..8 {
+            c.process_block(&mut block);
+        }
+        assert!(block.iter().all(|s| *s == 0.0), "volume 0 leaked audio");
+    }
+
+    /// DC offset is removed on a stereo stream as well as mono.
+    #[test]
+    fn stereo_dc_offset_is_removed() {
+        let mut c = Chain::new(48_000, 2, -1.0, 100.0);
+        let mut block = vec![0.25f32; 4_800 * 2];
+        // The DC blocker is a ~20 Hz one-pole: it needs ~100 ms to settle,
+        // and the limiter's 5 ms lookahead shifts the tail. Measure the
+        // steady-state middle of a 1 s block.
+        for _ in 0..10 {
+            c.process_block(&mut block);
+        }
+        let tail = &block[4_800..];
+        let mean = tail.iter().sum::<f32>() / tail.len() as f32;
+        assert!(mean.abs() < 5e-3, "stereo DC residue too high: {mean}");
+    }
+
+    /// The AGC gain is slewed: a sudden loud step must not snap the gain in a
+    /// single 10 ms frame (FR-4.2 ramp >= 20 ms, no click).
+    #[test]
+    fn agc_gain_is_ramped() {
+        let mut c = Chain::new(48_000, 1, -1.0, 100.0);
+        // Quiet first so the AGC has a positive target gain.
+        for _ in 0..30 {
+            let mut block = sine(4_800, 0.01, 1000.0, 48_000.0);
+            c.process_block(&mut block);
+        }
+        let g_before = c.agc.gain_db();
+        // One 10 ms frame of full-scale audio: the applied gain must move by
+        // at most one attack step (2 dB), not jump to the new target.
+        let mut block = sine(480, 0.999, 1000.0, 48_000.0);
+        c.process_block(&mut block);
+        let g_after = c.agc.gain_db();
+        let moved = (g_before - g_after).abs();
+        assert!(
+            moved <= 2.5,
+            "AGC gain jumped {moved:.2} dB in one 10 ms frame"
         );
     }
 

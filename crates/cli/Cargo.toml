@@ -11,3 +11,4 @@ path = "src/main.rs"
 
 [dependencies]
 calmstream-dsp = { path = "../dsp" }
+calmstream-engine = { path = "../engine" }

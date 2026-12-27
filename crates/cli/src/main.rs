@@ -10,6 +10,8 @@ use calmstream_dsp::Chain;
 
 const USAGE: &str = "usage: calmstream dsp <in.wav> <out.wav> [--ceiling dBTP] [--volume pct] [--json]\n\
                      calmstream guard <in.wav> <out.wav> [--ceiling dBTP] [--volume pct] [--json]\n\
+                     calmstream send <in.wav> <ip:port> [--session N] [--frames N]\n\
+                     calmstream recv <out.wav> <ip:port> [--frames N] [--ceiling dBTP] [--volume pct] [--profile lan|wifi]\n\
                      calmstream --version";
 
 fn main() -> ExitCode {
@@ -37,6 +39,8 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "dsp" | "guard" => run_harness(&args[0], &args[1..]),
+        "send" => run_send(&args[1..]),
+        "recv" => run_recv(&args[1..]),
         other => Err(format!("unknown subcommand `{other}`\n{USAGE}")),
     }
 }
@@ -273,4 +277,118 @@ mod wav {
             .and_then(|mut f| f.write_all(&out))
             .map_err(|e| format!("{path}: {e}"))
     }
+}
+
+/// `calmstream send <in.wav> <ip:port> [--session N] [--frames N]`
+///
+/// Sends a 48 kHz 16-bit WAV as 10 ms Opus frames over UDP (loopback mode).
+fn run_send(args: &[String]) -> Result<(), String> {
+    let mut pos = Vec::new();
+    let mut session = 0xCA15u32;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--session" => {
+                i += 1;
+                session = args
+                    .get(i)
+                    .ok_or("--session needs a value")?
+                    .parse()
+                    .map_err(|_| "bad --session")?;
+            }
+            "--frames" => {
+                i += 1;
+                let _: usize = args
+                    .get(i)
+                    .ok_or("--frames needs a value")?
+                    .parse()
+                    .map_err(|_| "bad --frames")?;
+            }
+            a => pos.push(a.to_string()),
+        }
+        i += 1;
+    }
+    if pos.len() != 2 {
+        return Err("usage: calmstream send <in.wav> <ip:port>".into());
+    }
+    let peer: std::net::SocketAddr = pos[1].parse().map_err(|e| format!("bad address: {e}"))?;
+    let wav = std::fs::read(&pos[0]).map_err(|e| format!("{}: {e}", pos[0]))?;
+    let mut t = calmstream_engine::transport::Transport::bind(([0, 0, 0, 0], 0).into(), session)
+        .map_err(|e| format!("bind: {e}"))?;
+    t.set_peer(Some(peer));
+    let (channels, rate, sent) =
+        calmstream_engine::pipeline::send_wav(&mut t, &wav).map_err(|e| e.to_string())?;
+    println!("sent {sent} frames ({channels} ch, {rate} Hz) to {peer}");
+    Ok(())
+}
+
+/// `calmstream recv <out.wav> <ip:port> [--frames N] [--ceiling dBTP] [--volume pct] [--profile lan|wifi]`
+///
+/// Binds UDP, receives `frames` 10 ms frames, runs the DSP chain and writes a
+/// 16-bit WAV (loopback mode; the audio-device path uses cpal when a daemon
+/// is available).
+fn run_recv(args: &[String]) -> Result<(), String> {
+    let mut pos = Vec::new();
+    let mut frames = 100usize;
+    let mut ceiling = -1.0f32;
+    let mut volume = 100.0f32;
+    let mut profile = calmstream_engine::jitter::LatencyProfile::LanCable;
+    let mut session = 0xCA15u32;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--frames" => {
+                i += 1;
+                frames = args
+                    .get(i)
+                    .ok_or("--frames needs a value")?
+                    .parse()
+                    .map_err(|_| "bad --frames")?;
+            }
+            "--ceiling" => {
+                i += 1;
+                ceiling = args
+                    .get(i)
+                    .ok_or("--ceiling needs a value")?
+                    .parse()
+                    .map_err(|_| "bad --ceiling")?;
+            }
+            "--volume" => {
+                i += 1;
+                volume = args
+                    .get(i)
+                    .ok_or("--volume needs a value")?
+                    .parse()
+                    .map_err(|_| "bad --volume")?;
+            }
+            "--profile" => {
+                i += 1;
+                profile = match args.get(i).map(String::as_str) {
+                    Some("wifi") => calmstream_engine::jitter::LatencyProfile::WifiStable,
+                    _ => calmstream_engine::jitter::LatencyProfile::LanCable,
+                };
+            }
+            "--session" => {
+                i += 1;
+                session = args
+                    .get(i)
+                    .ok_or("--session needs a value")?
+                    .parse()
+                    .map_err(|_| "bad --session")?;
+            }
+            a => pos.push(a.to_string()),
+        }
+        i += 1;
+    }
+    if pos.len() != 2 {
+        return Err("usage: calmstream recv <out.wav> <ip:port>".into());
+    }
+    let bind: std::net::SocketAddr = pos[1].parse().map_err(|e| format!("bad address: {e}"))?;
+    let mut t = calmstream_engine::transport::Transport::bind(bind, session)
+        .map_err(|e| format!("bind: {e}"))?;
+    let wav = calmstream_engine::pipeline::receive_wav(&mut t, profile, frames, ceiling, volume)
+        .map_err(|e| e.to_string())?;
+    std::fs::write(&pos[0], wav).map_err(|e| format!("{}: {e}", pos[0]))?;
+    println!("received {frames} frames -> {}", pos[0]);
+    Ok(())
 }

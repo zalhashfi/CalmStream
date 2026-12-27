@@ -15,8 +15,12 @@
 //! and the receive/play threads are layered on top once `cmake`, `pkg-config`
 //! and `pactl` are available on the host.
 
+pub mod codec;
+pub mod device;
 pub mod jitter;
 pub mod packet;
+pub mod pipeline;
+pub mod resample;
 pub mod transport;
 
 pub use calmstream_dsp;

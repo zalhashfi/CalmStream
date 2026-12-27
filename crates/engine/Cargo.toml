@@ -5,8 +5,8 @@ edition.workspace = true
 license.workspace = true
 description = "CalmStream audio transport engine (capture, Opus, UDP, jitter, DSP)"
 
-# Transport primitives that build anywhere (no CMake/hardware): wire framing,
-# jitter buffer, UDP. Capture/Opus/rubato land when the host has cmake,
-# pkg-config and pactl.
 [dependencies]
 calmstream-dsp = { path = "../dsp" }
+cpal = { version = "0.18", features = ["pulseaudio", "pipewire"] }
+rubato = "0.16"
+opus = "0.4"

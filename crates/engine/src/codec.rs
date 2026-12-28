@@ -12,8 +12,9 @@ pub const FRAME_MS: u32 = 10;
 pub const FRAME_SAMPLES: usize = 480;
 /// Default bitrate in bits per second.
 pub const DEFAULT_BITRATE: i32 = 64_000;
-/// Maximum encoded packet size (Opus caps a frame at 1275 bytes).
-pub const MAX_PACKET: usize = 1275;
+/// Maximum encoded packet size: bounded by the wire body limit so a high
+/// bitrate can never produce a packet `packet::encode` would reject.
+pub const MAX_PACKET: usize = crate::packet::MAX_BODY;
 
 /// Opus encoder for one direction.
 pub struct AudioEncoder {

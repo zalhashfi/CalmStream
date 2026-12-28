@@ -160,9 +160,10 @@ impl JitterBuffer {
         let slot = &self.slots[idx];
         let present = slot.valid && slot.seq == seq && slot.len > 0;
         self.next_seq = Some(seq.wrapping_add(1));
-        self.buffered = self.buffered.saturating_sub(1);
-        // Consume the slot so it cannot be popped twice (aliasing guard).
+        // Only a consumed packet reduces the fill level; a gap consumes no
+        // slot, so `buffered` (and therefore `ready`) must not drop.
         if present {
+            self.buffered = self.buffered.saturating_sub(1);
             let n = slot.len as usize;
             out[..n].copy_from_slice(&slot.data[..n]);
             self.slots[idx].valid = false;
@@ -173,6 +174,11 @@ impl JitterBuffer {
             self.last_gap = self.last_gap.saturating_add(1);
             None
         }
+    }
+
+    /// Packets currently stored and not yet consumed.
+    pub fn buffered(&self) -> u32 {
+        self.buffered
     }
 
     /// Consecutive missing frames ending at the last `pop` (for PLC/fade).
@@ -300,6 +306,40 @@ mod tests {
         assert!(!jb.ready(), "2 frames is below the 3-frame LAN prebuffer");
         jb.push(2, &[2]);
         assert!(jb.ready());
+    }
+
+    #[test]
+    fn gap_does_not_drop_the_fill_level() {
+        let mut jb = JitterBuffer::new(LatencyProfile::LanCable);
+        jb.push(0, &[0]);
+        jb.push(1, &[1]);
+        // seq 2 missing, 3 present.
+        jb.push(3, &[3]);
+        let mut out = [0u8; 16];
+        assert_eq!(jb.pop(&mut out), Some(1));
+        assert_eq!(jb.pop(&mut out), Some(1));
+        assert_eq!(jb.pop(&mut out), None, "gap for seq 2");
+        // The gap consumed no slot: one packet (seq 3) is still buffered.
+        assert_eq!(jb.buffered(), 1);
+        assert_eq!(jb.pop(&mut out), Some(1));
+        assert_eq!(out[0], 3);
+        assert_eq!(jb.buffered(), 0);
+    }
+
+    #[test]
+    fn pop_returns_the_length_of_the_popped_slot_not_the_last_push() {
+        let mut jb = JitterBuffer::new(LatencyProfile::WifiStable);
+        // 5 (len 3), 7 (len 9), 6 (len 1): the last push is 6, but popping 5
+        // must report 3 and popping 6 must report 1.
+        jb.push(5, &[5, 5, 5]);
+        jb.push(7, &[7; 9]);
+        jb.push(6, &[6]);
+        let mut out = [0u8; MAX_PAYLOAD];
+        assert_eq!(jb.pop(&mut out), Some(3));
+        assert_eq!(jb.pop(&mut out), Some(1));
+        assert_eq!(out[0], 6);
+        assert_eq!(jb.pop(&mut out), Some(9));
+        assert_eq!(out[0], 7);
     }
 
     #[test]

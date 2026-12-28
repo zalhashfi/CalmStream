@@ -49,6 +49,11 @@ impl Transport {
         self.socket.local_addr()
     }
 
+    /// Change how long `recv` waits before returning `Ok(None)`.
+    pub fn set_read_timeout(&self, timeout: Duration) -> io::Result<()> {
+        self.socket.set_read_timeout(Some(timeout))
+    }
+
     /// Set/clear the remote peer.
     pub fn set_peer(&mut self, peer: Option<SocketAddr>) {
         self.peer = peer;
@@ -73,9 +78,9 @@ impl Transport {
     }
 
     /// Poll for one packet. On success returns the header and a copy of the
-    /// body into `out`. Rejects (foreign/old/duplicate) return `Ok(None)`;
-    /// a sequence jump is returned as `Err(Reject::SeqJump)` through
-    /// `last_reject`.
+    /// body into `out`. Every rejection (foreign/old/duplicate/sequence jump)
+    /// returns `Ok(None)` and is recorded in `last_reject`; a spoofed packet
+    /// must never abort the stream.
     pub fn recv(&mut self, out: &mut [u8]) -> io::Result<Option<Header>> {
         let mut buf = [0u8; packet::MAX_PACKET + 1];
         let (len, from) = match self.socket.recv_from(&mut buf) {
@@ -94,19 +99,23 @@ impl Transport {
                 if p.header.kind == PacketKind::Control {
                     self.peer = Some(from);
                 }
-                match self.gate.check(p.header.seq, Instant::now()) {
-                    Ok(true) => {
-                        let n = p.body.len().min(out.len());
-                        out[..n].copy_from_slice(&p.body[..n]);
-                        self.last_body_len = n;
-                        Ok(Some(p.header))
-                    }
-                    Ok(false) => Ok(None),
-                    Err(reject) => {
-                        self.last_reject = Some(reject);
-                        Err(io::Error::other("sequence jump"))
+                // Only audio is sequenced. Control/report packets carry
+                // seq 0 and are idempotent, so they must never advance the
+                // gate (or be dropped by it).
+                if p.header.kind == PacketKind::Audio {
+                    match self.gate.check(p.header.seq, Instant::now()) {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(None),
+                        Err(reject) => {
+                            self.last_reject = Some(reject);
+                            return Ok(None);
+                        }
                     }
                 }
+                let n = p.body.len().min(out.len());
+                out[..n].copy_from_slice(&p.body[..n]);
+                self.last_body_len = n;
+                Ok(Some(p.header))
             }
             Err(reject) => {
                 self.last_reject = Some(reject);
@@ -191,5 +200,33 @@ mod tests {
         let mut out = [0u8; 16];
         assert!(b.recv(&mut out).unwrap().is_none());
         assert!(b.last_reject().is_none());
+    }
+
+    #[test]
+    fn control_packets_are_not_filtered_by_the_seq_gate() {
+        let (mut a, mut b) = pair();
+        let mut out = [0u8; 1200];
+        // Control packets always use seq 0: the second one must still arrive.
+        a.send_control(&Control::Hello { name: "x".into() })
+            .unwrap();
+        assert!(b.recv(&mut out).unwrap().is_some());
+        a.send_control(&Control::Ready).unwrap();
+        let h = b.recv(&mut out).unwrap().expect("second control arrives");
+        assert_eq!(h.kind, PacketKind::Control);
+    }
+
+    #[test]
+    fn control_before_audio_does_not_drop_the_first_audio_frame() {
+        let (mut a, mut b) = pair();
+        let mut out = [0u8; 1200];
+        a.send_control(&Control::Ready).unwrap();
+        a.send_audio(&[7, 8, 9]).unwrap();
+        // Control first.
+        let h = b.recv(&mut out).unwrap().expect("control arrives");
+        assert_eq!(h.kind, PacketKind::Control);
+        // Then audio seq 0 must not be dropped by the gate.
+        let h = b.recv(&mut out).unwrap().expect("audio seq 0 arrives");
+        assert_eq!(h.kind, PacketKind::Audio);
+        assert_eq!(h.seq, 0);
     }
 }

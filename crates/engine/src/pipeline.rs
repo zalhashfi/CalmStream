@@ -7,13 +7,34 @@
 //! transport; `receive_to_wav` writes the decoded, DSP-protected stream.
 
 use std::io;
+use std::time::{Duration, Instant};
 
 use calmstream_dsp::Chain;
 
 use crate::codec::{AudioDecoder, AudioEncoder, FRAME_SAMPLES};
 use crate::jitter::{JitterBuffer, LatencyProfile};
-use crate::packet::PacketKind;
+use crate::packet::{Control, PacketKind};
 use crate::transport::Transport;
+
+/// How long the receiver waits for the first audio before giving up.
+const PREBUFFER_DEADLINE: Duration = Duration::from_millis(500);
+/// Poll interval during playout (10 ms frames arrive at real-time pace).
+const PLAYOUT_POLL: Duration = Duration::from_millis(20);
+/// Gaps longer than this many frames start the cosine fade-out.
+const PLC_FRAMES: u32 = 3;
+
+/// Apply a half-cosine ramp 1 → 0 across one frame (no step discontinuity).
+fn cosine_fade(pcm: &mut [f32], channels: usize, pos: usize) {
+    let n = FRAME_SAMPLES as f32;
+    for (k, s) in pcm.iter_mut().enumerate() {
+        let i = pos + k / channels;
+        if i >= FRAME_SAMPLES {
+            *s = 0.0;
+        } else {
+            *s *= 0.5 * (1.0 + (std::f32::consts::PI * i as f32 / n).cos());
+        }
+    }
+}
 
 /// 16-bit WAV header (canonical 44-byte PCM header).
 fn wav_header(data_len: u32, channels: u16, sample_rate: u32) -> [u8; 44] {
@@ -58,6 +79,9 @@ pub fn send_wav(transport: &mut Transport, wav: &[u8]) -> io::Result<(u16, u32, 
         transport.send_audio(&pkt[..n])?;
         sent += 1;
     }
+    // Normal end of stream: the receiver stops after draining the buffer
+    // instead of waiting for a prebuffer deadline.
+    transport.send_control(&Control::Bye)?;
     Ok((channels, sample_rate, sent))
 }
 
@@ -79,52 +103,90 @@ pub fn receive_wav(
     let mut dec =
         AudioDecoder::new(channels).map_err(|e| io::Error::other(format!("opus decoder: {e}")))?;
     let mut chain = Chain::new(48_000, channels as usize, ceiling_dbtp, volume_pct);
-    let mut pcm_out: Vec<i16> = Vec::with_capacity(frames * FRAME_SAMPLES * channels as usize);
+    let frame_len = FRAME_SAMPLES * channels as usize;
+    let mut pcm_out: Vec<i16> = Vec::with_capacity(frames * frame_len);
     let mut body = [0u8; crate::packet::MAX_BODY];
-    let mut decoded = vec![0i16; FRAME_SAMPLES * channels as usize];
-    let mut pcm_f = vec![0f32; FRAME_SAMPLES * channels as usize];
+    let mut decoded = vec![0i16; frame_len];
+    let mut pcm_f = vec![0f32; frame_len];
+    let mut bye = false;
 
-    // Prebuffer: read until the jitter buffer is ready (or we have enough).
-    loop {
+    // Prebuffer: read until the jitter buffer is ready, the sender says Bye,
+    // or no audio arrives within the deadline (sender died / nothing sent).
+    let deadline = Instant::now() + PREBUFFER_DEADLINE;
+    while !jb.ready() && !bye {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "no audio stream within the prebuffer deadline",
+            ));
+        }
         match transport.recv(&mut body)? {
             Some(h) if h.kind == PacketKind::Audio => {
                 let n = transport.last_body_len();
                 jb.push(h.seq, &body[..n]);
-                if jb.ready() {
-                    break;
+            }
+            Some(h) if h.kind == PacketKind::Control => {
+                let n = transport.last_body_len();
+                if Control::decode(&body[..n]) == Some(Control::Bye) {
+                    bye = true;
                 }
             }
-            Some(_) => {}
-            None => {
-                if jb.ready() {
-                    break;
-                }
-            }
+            Some(_) | None => {}
         }
     }
+    transport.set_read_timeout(PLAYOUT_POLL)?;
 
     // Play out `frames` frames.
     let mut produced = 0usize;
+    // Cosine fade-out state for gaps longer than PLC_FRAMES.
+    let mut fade_pos = 0usize;
+    let mut fading = false;
     while produced < frames {
-        // Drain whatever has arrived (non-blocking-ish via read timeout).
-        if let Some(h) = transport.recv(&mut body)?
-            && h.kind == PacketKind::Audio
-        {
-            let n = transport.last_body_len();
-            jb.push(h.seq, &body[..n]);
-        }
-        let gap = jb.pop(&mut body).is_none();
-        if gap {
-            let _ = dec.conceal(&mut decoded);
-            // Long gaps fade out (cosine) rather than repeat a stale tone.
-            if jb.last_gap() > 3 {
-                decoded.iter_mut().for_each(|s| *s = 0);
+        if !bye {
+            match transport.recv(&mut body)? {
+                Some(h) if h.kind == PacketKind::Audio => {
+                    let n = transport.last_body_len();
+                    jb.push(h.seq, &body[..n]);
+                }
+                Some(h) if h.kind == PacketKind::Control => {
+                    let n = transport.last_body_len();
+                    if Control::decode(&body[..n]) == Some(Control::Bye) {
+                        bye = true;
+                    }
+                }
+                Some(_) | None => {}
             }
-        } else {
-            let n = transport.last_body_len();
-            let _ = dec.decode(&body[..n], &mut decoded);
+        }
+        // Sender said Bye: stop once the jitter buffer is drained.
+        if bye && jb.buffered() == 0 {
+            break;
+        }
+        match jb.pop(&mut body) {
+            Some(n) => {
+                fade_pos = 0;
+                fading = false;
+                let _ = dec.decode(&body[..n], &mut decoded);
+            }
+            None if jb.last_gap() <= PLC_FRAMES => {
+                // Short loss: Opus PLC only.
+                let _ = dec.conceal(&mut decoded);
+            }
+            None if fade_pos < FRAME_SAMPLES => {
+                // Long loss, first faded frame: conceal then ramp out.
+                fading = true;
+                let _ = dec.conceal(&mut decoded);
+            }
+            None => {
+                // Fade exhausted: silent until a valid packet arrives.
+                fading = false;
+                decoded.fill(0);
+            }
         }
         AudioDecoder::i16_to_f32(&decoded, &mut pcm_f);
+        if fading {
+            cosine_fade(&mut pcm_f, channels as usize, fade_pos);
+            fade_pos += FRAME_SAMPLES;
+        }
         chain.process_block(&mut pcm_f);
         for &s in pcm_f.iter() {
             pcm_out.push((s.clamp(-1.0, 1.0) * 32767.0).round() as i16);
@@ -200,6 +262,57 @@ mod tests {
         assert_eq!(ch, 1);
         assert_eq!(rate, 48_000);
         assert_eq!(got, pcm);
+    }
+
+    #[test]
+    fn cosine_fade_ramps_from_unity_to_zero() {
+        let mut pcm = vec![1.0f32; FRAME_SAMPLES * 2];
+        cosine_fade(&mut pcm, 2, 0);
+        assert!(pcm[0] > 0.999, "fade must start at unity: {}", pcm[0]);
+        // Mid-frame gain is 0.5 (cos(pi/2) = 0).
+        let mid = FRAME_SAMPLES / 2 * 2;
+        assert!((pcm[mid] - 0.5).abs() < 1e-3, "mid gain {}", pcm[mid]);
+        // Last sample is ~0 and never negative.
+        assert!(pcm[pcm.len() - 2].abs() < 1e-3);
+        assert!(pcm.iter().all(|&s| s >= 0.0));
+        // A second call with pos past the frame forces silence.
+        let mut tail = vec![1.0f32; FRAME_SAMPLES * 2];
+        cosine_fade(&mut tail, 2, FRAME_SAMPLES);
+        assert!(tail.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn receiver_errors_when_no_stream_arrives() {
+        let mut b = Transport::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 9).unwrap();
+        let t0 = Instant::now();
+        let err = receive_wav(&mut b, LatencyProfile::LanCable, 10, -1.0, 100.0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(t0.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn receiver_stops_on_bye_when_stream_is_shorter_than_requested() {
+        let mut a = Transport::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 11).unwrap();
+        let mut b = Transport::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 11).unwrap();
+        a.set_peer(Some(b.local_addr().unwrap()));
+        b.set_peer(Some(a.local_addr().unwrap()));
+        // 50 ms of tone = 5 frames, but ask the receiver for 100.
+        let pcm: Vec<i16> = (0..2400)
+            .map(|i| {
+                ((2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * 0.4 * 32767.0)
+                    as i16
+            })
+            .collect();
+        let wav = write_wav(&pcm, 1, 48_000);
+        send_wav(&mut a, &wav).unwrap();
+        let out = receive_wav(&mut b, LatencyProfile::LanCable, 100, -1.0, 100.0).unwrap();
+        // Each 10 ms frame is 480 samples × 2 ch × 2 bytes = 1920 bytes.
+        let frames = (out.len() - 44) / 1920;
+        assert!(
+            frames < 50,
+            "receiver should stop at Bye, got {frames} frames"
+        );
+        assert!(frames > 0);
     }
 
     #[test]

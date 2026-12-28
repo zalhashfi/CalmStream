@@ -11,7 +11,7 @@ use calmstream_dsp::Chain;
 const USAGE: &str = "usage: calmstream dsp <in.wav> <out.wav> [--ceiling dBTP] [--volume pct] [--json]\n\
                      calmstream guard <in.wav> <out.wav> [--ceiling dBTP] [--volume pct] [--json]\n\
                      calmstream send <in.wav> <ip:port> [--session N] [--frames N]\n\
-                     calmstream recv <out.wav> <ip:port> [--frames N] [--ceiling dBTP] [--volume pct] [--profile lan|wifi]\n\
+                     calmstream recv <out.wav> <ip:port> [--frames N] [--ceiling dBTP] [--volume pct] [--profile lan|wifi] [--rate HZ]\n\
                      calmstream --version";
 
 fn main() -> ExitCode {
@@ -334,9 +334,21 @@ fn run_recv(args: &[String]) -> Result<(), String> {
     let mut volume = 100.0f32;
     let mut profile = calmstream_engine::jitter::LatencyProfile::LanCable;
     let mut session = 0xCA15u32;
+    let mut out_rate = 48_000u32;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--rate" => {
+                i += 1;
+                out_rate = args
+                    .get(i)
+                    .ok_or("--rate needs a value")?
+                    .parse()
+                    .map_err(|_| "bad --rate")?;
+                if !(8_000..=192_000).contains(&out_rate) {
+                    return Err(format!("--rate out of range 8000..192000: {out_rate}"));
+                }
+            }
             "--frames" => {
                 i += 1;
                 frames = args
@@ -386,9 +398,11 @@ fn run_recv(args: &[String]) -> Result<(), String> {
     let bind: std::net::SocketAddr = pos[1].parse().map_err(|e| format!("bad address: {e}"))?;
     let mut t = calmstream_engine::transport::Transport::bind(bind, session)
         .map_err(|e| format!("bind: {e}"))?;
-    let wav = calmstream_engine::pipeline::receive_wav(&mut t, profile, frames, ceiling, volume)
-        .map_err(|e| e.to_string())?;
+    let wav = calmstream_engine::pipeline::receive_wav(
+        &mut t, profile, frames, ceiling, volume, out_rate,
+    )
+    .map_err(|e| e.to_string())?;
     std::fs::write(&pos[0], wav).map_err(|e| format!("{}: {e}", pos[0]))?;
-    println!("received {frames} frames -> {}", pos[0]);
+    println!("received {frames} frames at {out_rate} Hz -> {}", pos[0]);
     Ok(())
 }

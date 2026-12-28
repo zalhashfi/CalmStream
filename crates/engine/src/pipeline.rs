@@ -14,6 +14,7 @@ use calmstream_dsp::Chain;
 use crate::codec::{AudioDecoder, AudioEncoder, FRAME_SAMPLES};
 use crate::jitter::{JitterBuffer, LatencyProfile};
 use crate::packet::{Control, PacketKind};
+use crate::resample::{DriftControl, Resampler};
 use crate::transport::Transport;
 
 /// How long the receiver waits for the first audio before giving up.
@@ -59,25 +60,74 @@ fn wav_header(data_len: u32, channels: u16, sample_rate: u32) -> [u8; 44] {
 
 /// Send a 16-bit PCM WAV over UDP as 10 ms Opus frames.
 ///
-/// The WAV must be 48 kHz, 1 or 2 channels. Returns the number of frames sent.
+/// Any input rate in 8–192 kHz is resampled to 48 kHz before encoding (1 or
+/// 2 channels). Returns `(channels, input_rate, frames_sent)`.
 pub fn send_wav(transport: &mut Transport, wav: &[u8]) -> io::Result<(u16, u32, usize)> {
     let (channels, sample_rate, pcm) = parse_wav(wav)?;
-    if sample_rate != 48_000 {
-        return Err(io::Error::other("send_wav expects 48 kHz PCM"));
+    if channels == 0 || channels > 2 {
+        return Err(io::Error::other("send_wav supports 1 or 2 channels"));
     }
     let mut enc =
         AudioEncoder::new(channels).map_err(|e| io::Error::other(format!("opus encoder: {e}")))?;
     let frame_len = FRAME_SAMPLES * channels as usize;
     let mut pkt = [0u8; crate::codec::MAX_PACKET];
     let mut sent = 0usize;
-    for chunk in pcm.chunks(frame_len) {
+
+    if sample_rate == 48_000 {
         let mut frame = vec![0i16; frame_len];
-        frame[..chunk.len()].copy_from_slice(chunk);
-        let n = enc
-            .encode(&frame, &mut pkt)
-            .map_err(|e| io::Error::other(format!("opus encode: {e}")))?;
-        transport.send_audio(&pkt[..n])?;
-        sent += 1;
+        for chunk in pcm.chunks(frame_len) {
+            frame.fill(0);
+            frame[..chunk.len()].copy_from_slice(chunk);
+            let n = enc
+                .encode(&frame, &mut pkt)
+                .map_err(|e| io::Error::other(format!("opus encode: {e}")))?;
+            transport.send_audio(&pkt[..n])?;
+            sent += 1;
+        }
+    } else {
+        // Capture at a native device rate: resample to 48 kHz before encode.
+        let mut rs = Resampler::to_48k(sample_rate, channels as usize)
+            .map_err(|e| io::Error::other(format!("resampler: {e}")))?;
+        let chunk_in = rs.chunk_in() * channels as usize;
+        let mut f_in = vec![0.0f32; chunk_in];
+        let mut f_out = vec![0.0f32; rs.output_frames_max() * channels as usize];
+        let mut pcm_out = vec![0i16; frame_len];
+        let mut pending: Vec<i16> = Vec::new();
+        for chunk in pcm.chunks(chunk_in) {
+            f_in.fill(0.0);
+            for (i, &s) in chunk.iter().enumerate() {
+                f_in[i] = s as f32 / 32768.0;
+            }
+            let n = rs.process(&f_in, &mut f_out);
+            if n == 0 {
+                continue;
+            }
+            pending.reserve(n * channels as usize);
+            for &s in &f_out[..n * channels as usize] {
+                pending.push((s.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+            }
+            let mut start = 0;
+            while pending.len() - start >= frame_len {
+                pcm_out.copy_from_slice(&pending[start..start + frame_len]);
+                start += frame_len;
+                let n = enc
+                    .encode(&pcm_out, &mut pkt)
+                    .map_err(|e| io::Error::other(format!("opus encode: {e}")))?;
+                transport.send_audio(&pkt[..n])?;
+                sent += 1;
+            }
+            pending.drain(..start);
+        }
+        if !pending.is_empty() {
+            pcm_out.fill(0);
+            let rest = pending.len().min(frame_len);
+            pcm_out[..rest].copy_from_slice(&pending[..rest]);
+            let n = enc
+                .encode(&pcm_out, &mut pkt)
+                .map_err(|e| io::Error::other(format!("opus encode: {e}")))?;
+            transport.send_audio(&pkt[..n])?;
+            sent += 1;
+        }
     }
     // Normal end of stream: the receiver stops after draining the buffer
     // instead of waiting for a prebuffer deadline.
@@ -97,18 +147,38 @@ pub fn receive_wav(
     frames: usize,
     ceiling_dbtp: f32,
     volume_pct: f32,
+    out_rate: u32,
 ) -> io::Result<Vec<u8>> {
+    if !(8_000..=192_000).contains(&out_rate) {
+        return Err(io::Error::other("out_rate out of range 8000..192000"));
+    }
     let channels = 2u16;
     let mut jb = JitterBuffer::new(profile);
     let mut dec =
         AudioDecoder::new(channels).map_err(|e| io::Error::other(format!("opus decoder: {e}")))?;
-    let mut chain = Chain::new(48_000, channels as usize, ceiling_dbtp, volume_pct);
+    // Q3: resample 48 kHz -> device rate BEFORE the chain, so the limiter is
+    // still the last stage and the ceiling is enforced at the output rate.
+    let mut rs = if out_rate == 48_000 {
+        None
+    } else {
+        Some(
+            Resampler::from_48k(out_rate, channels as usize)
+                .map_err(|e| io::Error::other(format!("resampler: {e}")))?,
+        )
+    };
+    let mut chain = Chain::new(out_rate, channels as usize, ceiling_dbtp, volume_pct);
     let frame_len = FRAME_SAMPLES * channels as usize;
     let mut pcm_out: Vec<i16> = Vec::with_capacity(frames * frame_len);
     let mut body = [0u8; crate::packet::MAX_BODY];
     let mut decoded = vec![0i16; frame_len];
     let mut pcm_f = vec![0f32; frame_len];
     let mut bye = false;
+    let mut drift = DriftControl::new(profile.start_delay_frames() as f32 / 2.0);
+    let rs_cap = rs
+        .as_ref()
+        .map(|r| r.output_frames_max() * channels as usize)
+        .unwrap_or(0);
+    let mut rs_buf = vec![0.0f32; rs_cap];
 
     // Prebuffer: read until the jitter buffer is ready, the sender says Bye,
     // or no audio arrives within the deadline (sender died / nothing sent).
@@ -187,6 +257,24 @@ pub fn receive_wav(
             cosine_fade(&mut pcm_f, channels as usize, fade_pos);
             fade_pos += FRAME_SAMPLES;
         }
+        if let Some(r) = rs.as_mut() {
+            // Steer the ratio from the jitter fill level (one update per 10 ms
+            // frame -> the controller's own 1 s period gates the changes).
+            let rel = drift.update(jb.buffered() as f32, 0.01);
+            r.set_relative_ratio(rel);
+            let n = r.process(&pcm_f, &mut rs_buf);
+            let resampled = &mut rs_buf[..n * channels as usize];
+            // Run the chain in chunks at the output rate (10 ms at out_rate).
+            let out_frame = ((out_rate / 100) as usize).max(1) * channels as usize;
+            for chunk in resampled.chunks_mut(out_frame) {
+                chain.process_block(chunk);
+                for &s in chunk.iter() {
+                    pcm_out.push((s.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+                }
+            }
+            produced += 1;
+            continue;
+        }
         chain.process_block(&mut pcm_f);
         for &s in pcm_f.iter() {
             pcm_out.push((s.clamp(-1.0, 1.0) * 32767.0).round() as i16);
@@ -196,7 +284,7 @@ pub fn receive_wav(
 
     let data_len = (pcm_out.len() * 2) as u32;
     let mut wav = Vec::with_capacity(44 + data_len as usize);
-    wav.extend_from_slice(&wav_header(data_len, channels, 48_000));
+    wav.extend_from_slice(&wav_header(data_len, channels, out_rate));
     for s in pcm_out {
         wav.extend_from_slice(&s.to_le_bytes());
     }
@@ -285,9 +373,59 @@ mod tests {
     fn receiver_errors_when_no_stream_arrives() {
         let mut b = Transport::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 9).unwrap();
         let t0 = Instant::now();
-        let err = receive_wav(&mut b, LatencyProfile::LanCable, 10, -1.0, 100.0).unwrap_err();
+        let err =
+            receive_wav(&mut b, LatencyProfile::LanCable, 10, -1.0, 100.0, 48_000).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(t0.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn sender_resamples_44k1_input_to_48k_frames() {
+        let mut a = Transport::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 13).unwrap();
+        let mut b = Transport::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 13).unwrap();
+        a.set_peer(Some(b.local_addr().unwrap()));
+        b.set_peer(Some(a.local_addr().unwrap()));
+        // 100 ms of 1 kHz tone at 44.1 kHz (4410 samples) -> ~10 frames at 48 kHz.
+        let pcm: Vec<i16> = (0..4410)
+            .map(|i| {
+                ((2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 44_100.0).sin() * 0.4 * 32767.0)
+                    as i16
+            })
+            .collect();
+        let wav = write_wav(&pcm, 1, 44_100);
+        let (_, rate, sent) = send_wav(&mut a, &wav).unwrap();
+        assert_eq!(rate, 44_100);
+        assert!((9..=12).contains(&sent), "expected ~10 frames, got {sent}");
+        let out = receive_wav(&mut b, LatencyProfile::LanCable, 20, -1.0, 100.0, 48_000).unwrap();
+        assert_eq!(u32::from_le_bytes(out[24..28].try_into().unwrap()), 48_000);
+    }
+
+    #[test]
+    fn receiver_resamples_to_44k1_before_the_chain() {
+        let mut a = Transport::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 14).unwrap();
+        let mut b = Transport::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 14).unwrap();
+        a.set_peer(Some(b.local_addr().unwrap()));
+        b.set_peer(Some(a.local_addr().unwrap()));
+        let pcm: Vec<i16> = (0..4800)
+            .map(|i| {
+                ((2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48_000.0).sin() * 0.4 * 32767.0)
+                    as i16
+            })
+            .collect();
+        let wav = write_wav(&pcm, 1, 48_000);
+        send_wav(&mut a, &wav).unwrap();
+        let out = receive_wav(&mut b, LatencyProfile::LanCable, 20, -1.0, 100.0, 44_100).unwrap();
+        assert_eq!(u32::from_le_bytes(out[24..28].try_into().unwrap()), 44_100);
+        // Peak stays under the -1 dBTP ceiling at the output rate.
+        let samples: Vec<i16> = out[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
+            .collect();
+        let peak = samples.iter().map(|&s| s.unsigned_abs()).max().unwrap() as f32 / 32768.0;
+        let db = 20.0 * peak.log10();
+        assert!(db <= -0.99, "peak {db:.2} dBFS above ceiling");
     }
 
     #[test]
@@ -305,7 +443,7 @@ mod tests {
             .collect();
         let wav = write_wav(&pcm, 1, 48_000);
         send_wav(&mut a, &wav).unwrap();
-        let out = receive_wav(&mut b, LatencyProfile::LanCable, 100, -1.0, 100.0).unwrap();
+        let out = receive_wav(&mut b, LatencyProfile::LanCable, 100, -1.0, 100.0, 48_000).unwrap();
         // Each 10 ms frame is 480 samples × 2 ch × 2 bytes = 1920 bytes.
         let frames = (out.len() - 44) / 1920;
         assert!(
@@ -333,7 +471,7 @@ mod tests {
         let wav = write_wav(&pcm, 1, 48_000);
         let (_, _, sent) = send_wav(&mut a, &wav).unwrap();
         assert_eq!(sent, 20);
-        let out = receive_wav(&mut b, LatencyProfile::LanCable, 20, -1.0, 100.0).unwrap();
+        let out = receive_wav(&mut b, LatencyProfile::LanCable, 20, -1.0, 100.0, 48_000).unwrap();
         assert!(out.len() > 44, "received WAV has no payload");
         assert_eq!(&out[0..4], b"RIFF");
         // Header says 2 channels at 48 kHz (receiver outputs stereo).

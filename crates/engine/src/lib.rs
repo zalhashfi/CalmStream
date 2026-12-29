@@ -23,5 +23,6 @@ pub mod packet;
 pub mod pipeline;
 pub mod resample;
 pub mod transport;
+pub mod virtual_device;
 
 pub use calmstream_dsp;

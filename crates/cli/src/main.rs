@@ -13,6 +13,7 @@ const USAGE: &str = "usage: calmstream dsp <in.wav> <out.wav> [--ceiling dBTP] [
                      calmstream send <in.wav> <ip:port> [--session N] [--frames N]\n\
                      calmstream recv <out.wav> <ip:port> [--frames N] [--ceiling dBTP] [--volume pct] [--profile lan|wifi] [--rate HZ]\n\
                     calmstream config [--init]\n\
+                    calmstream virtual [setup|teardown|cleanup]\n\
                      calmstream --version";
 
 fn main() -> ExitCode {
@@ -43,6 +44,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "send" => run_send(&args[1..]),
         "recv" => run_recv(&args[1..]),
         "config" => run_config(&args[1..]),
+        "virtual" => run_virtual(&args[1..]),
         other => Err(format!("unknown subcommand `{other}`\n{USAGE}")),
     }
 }
@@ -278,6 +280,41 @@ mod wav {
         File::create(path)
             .and_then(|mut f| f.write_all(&out))
             .map_err(|e| format!("{path}: {e}"))
+    }
+}
+
+/// `calmstream virtual [setup|teardown|cleanup]` — manage the PulseAudio
+/// virtual devices (`calmstream_output`, `calmstream_mic_sink`, `calmstream_mic`).
+///
+/// `setup` creates the devices and keeps them for the lifetime of this
+/// process (unloaded on exit); `cleanup` removes orphans from a previous
+/// crash; `teardown` is an alias for cleanup.
+fn run_virtual(args: &[String]) -> Result<(), String> {
+    use calmstream_engine::virtual_device as vd;
+    match args.first().map(String::as_str).unwrap_or("setup") {
+        "cleanup" | "teardown" => {
+            let n = vd::cleanup_orphans().map_err(|e| e.to_string())?;
+            println!("removed {n} orphan module(s)");
+            Ok(())
+        }
+        "setup" => {
+            let devices = vd::VirtualDevices::setup().map_err(|e| e.to_string())?;
+            println!(
+                "created virtual devices: sink {} (monitor for system audio), mic {} -> {}",
+                vd::OUTPUT_SINK,
+                vd::MIC_SINK,
+                vd::MIC_SOURCE
+            );
+            println!("modules: {:?}", devices.module_ids());
+            println!("press Ctrl-C to unload them");
+            // Hold the devices until interrupted; Drop unloads them.
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+        }
+        other => Err(format!(
+            "unknown virtual action `{other}` (expected setup|teardown|cleanup)"
+        )),
     }
 }
 

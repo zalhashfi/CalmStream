@@ -840,8 +840,11 @@ struct TruePeakMeter {
 impl TruePeakMeter {
     fn new(sample_rate: u32, channels: usize) -> Self {
         Self {
+            // NFR-2 allows a 4x or 8x meter; 4x is half the CPU and detects
+            // the same inter-sample peaks on the EBU 3341 vector (-0.82 dBTP
+            // at both factors). The limiter itself stays 8x (D8).
             up: (0..channels)
-                .map(|_| truepeak::Upsampler::new(8, sample_rate).expect("supported rate"))
+                .map(|_| truepeak::Upsampler::new(4, sample_rate).expect("supported rate"))
                 .collect(),
             planar: vec![Vec::new(); channels],
             upsampled: vec![Vec::new(); channels],

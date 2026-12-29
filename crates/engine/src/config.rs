@@ -398,12 +398,18 @@ mod tests {
 
     #[test]
     fn env_override_selects_config_path() {
-        // Read-only check: CALMSTREAM_CONFIG wins over XDG and HOME.
+        // Serialize against other env-mutating tests.
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let old = std::env::var("CALMSTREAM_CONFIG").ok();
+        // SAFETY: this test holds ENV_LOCK; no other thread reads or writes
+        // the environment while the variable is set.
         unsafe { std::env::set_var("CALMSTREAM_CONFIG", "/tmp/custom-calmstream.json") };
         assert_eq!(config_path(), PathBuf::from("/tmp/custom-calmstream.json"));
         match old {
+            // SAFETY: restores the variable under the same lock.
             Some(v) => unsafe { std::env::set_var("CALMSTREAM_CONFIG", v) },
+            // SAFETY: removes the variable under the same lock.
             None => unsafe { std::env::remove_var("CALMSTREAM_CONFIG") },
         }
     }

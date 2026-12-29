@@ -10,8 +10,8 @@ use calmstream_dsp::Chain;
 
 const USAGE: &str = "usage: calmstream dsp <in.wav> <out.wav> [--ceiling dBTP] [--volume pct] [--json]\n\
                      calmstream guard <in.wav> <out.wav> [--ceiling dBTP] [--volume pct] [--json]\n\
-                     calmstream send <in.wav> <ip:port> [--session N] [--frames N]\n\
-                     calmstream recv <out.wav> <ip:port> [--frames N] [--ceiling dBTP] [--volume pct] [--profile lan|wifi] [--rate HZ]\n\
+                     calmstream send <in.wav> <ip:port> [--session N] [--frames N] [--bench]\n\
+                     calmstream recv <out.wav> <ip:port> [--frames N] [--ceiling dBTP] [--volume pct] [--profile lan|wifi] [--rate HZ] [--bench]\n\
                     calmstream config [--init]\n\
                     calmstream virtual [setup|teardown|cleanup]\n\
                      calmstream --version";
@@ -368,6 +368,7 @@ fn run_send(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "bad --frames")?;
             }
+            "--bench" => {}
             a => pos.push(a.to_string()),
         }
         i += 1;
@@ -380,10 +381,40 @@ fn run_send(args: &[String]) -> Result<(), String> {
     let mut t = calmstream_engine::transport::Transport::bind(([0, 0, 0, 0], 0).into(), session)
         .map_err(|e| format!("bind: {e}"))?;
     t.set_peer(Some(peer));
+    let bench = args.iter().any(|a| a == "--bench");
+    let t0 = std::time::Instant::now();
     let (channels, rate, sent) =
         calmstream_engine::pipeline::send_wav(&mut t, &wav).map_err(|e| e.to_string())?;
     println!("sent {sent} frames ({channels} ch, {rate} Hz) to {peer}");
+    if bench {
+        let secs = t0.elapsed().as_secs_f64();
+        let audio_s = sent as f64 * 0.010;
+        let cpu = cpu_seconds();
+        println!(
+            "bench: {sent} frames, audio {audio_s:.2}s, wall {secs:.2}s, cpu {:.3}s ({:.1}% of 1 core, {:.1}x realtime)",
+            cpu,
+            if secs > 0.0 { cpu / secs * 100.0 } else { 0.0 },
+            if secs > 0.0 { audio_s / secs } else { 0.0 }
+        );
+    }
     Ok(())
+}
+
+/// Process CPU time (user + system) of this process in seconds.
+fn cpu_seconds() -> f64 {
+    // /proc/self/stat fields 14 (utime) and 15 (stime) in clock ticks.
+    let Ok(text) = std::fs::read_to_string("/proc/self/stat") else {
+        return 0.0;
+    };
+    // comm may contain spaces/parens: split after the last ')'.
+    let Some(rest) = text.rsplit(')').next() else {
+        return 0.0;
+    };
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let ticks_per_sec = 100.0; // USER_HZ on Linux x86_64
+    let utime: f64 = fields.get(11).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    let stime: f64 = fields.get(12).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    (utime + stime) / ticks_per_sec
 }
 
 /// `calmstream recv <out.wav> <ip:port> [--frames N] [--ceiling dBTP] [--volume pct] [--profile lan|wifi]`
@@ -452,6 +483,7 @@ fn run_recv(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "bad --session")?;
             }
+            "--bench" => {}
             a => pos.push(a.to_string()),
         }
         i += 1;
@@ -462,11 +494,23 @@ fn run_recv(args: &[String]) -> Result<(), String> {
     let bind: std::net::SocketAddr = pos[1].parse().map_err(|e| format!("bad address: {e}"))?;
     let mut t = calmstream_engine::transport::Transport::bind(bind, session)
         .map_err(|e| format!("bind: {e}"))?;
+    let bench = args.iter().any(|a| a == "--bench");
+    let t0 = std::time::Instant::now();
     let wav = calmstream_engine::pipeline::receive_wav(
         &mut t, profile, frames, ceiling, volume, out_rate,
     )
     .map_err(|e| e.to_string())?;
     std::fs::write(&pos[0], wav).map_err(|e| format!("{}: {e}", pos[0]))?;
     println!("received {frames} frames at {out_rate} Hz -> {}", pos[0]);
+    if bench {
+        let secs = t0.elapsed().as_secs_f64();
+        let audio_s = frames as f64 * 0.010;
+        let cpu = cpu_seconds();
+        println!(
+            "bench: {frames} frames, audio {audio_s:.2}s, wall {secs:.2}s, cpu {:.3}s ({:.1}% of 1 core)",
+            cpu,
+            if secs > 0.0 { cpu / secs * 100.0 } else { 0.0 }
+        );
+    }
     Ok(())
 }

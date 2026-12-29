@@ -12,6 +12,7 @@ const USAGE: &str = "usage: calmstream dsp <in.wav> <out.wav> [--ceiling dBTP] [
                      calmstream guard <in.wav> <out.wav> [--ceiling dBTP] [--volume pct] [--json]\n\
                      calmstream send <in.wav> <ip:port> [--session N] [--frames N]\n\
                      calmstream recv <out.wav> <ip:port> [--frames N] [--ceiling dBTP] [--volume pct] [--profile lan|wifi] [--rate HZ]\n\
+                    calmstream config [--init]\n\
                      calmstream --version";
 
 fn main() -> ExitCode {
@@ -41,6 +42,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "dsp" | "guard" => run_harness(&args[0], &args[1..]),
         "send" => run_send(&args[1..]),
         "recv" => run_recv(&args[1..]),
+        "config" => run_config(&args[1..]),
         other => Err(format!("unknown subcommand `{other}`\n{USAGE}")),
     }
 }
@@ -277,6 +279,31 @@ mod wav {
             .and_then(|mut f| f.write_all(&out))
             .map_err(|e| format!("{path}: {e}"))
     }
+}
+
+/// `calmstream config [--init]` — show (or create) the config file.
+fn run_config(args: &[String]) -> Result<(), String> {
+    use calmstream_engine::config;
+    let path = config::config_path();
+    if args.iter().any(|a| a == "--init") {
+        let (cfg, report) = config::load(&path).map_err(|e| e.to_string())?;
+        config::save(&path, &cfg).map_err(|e| e.to_string())?;
+        for w in &report.warnings {
+            eprintln!("warning: {w}");
+        }
+        println!("wrote {}", path.display());
+        return Ok(());
+    }
+    let (cfg, report) = config::load(&path).map_err(|e| e.to_string())?;
+    for w in &report.warnings {
+        eprintln!("warning: {w}");
+    }
+    println!("path: {}", path.display());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?
+    );
+    Ok(())
 }
 
 /// `calmstream send <in.wav> <ip:port> [--session N] [--frames N]`

@@ -16,6 +16,7 @@
 //! and `pactl` are available on the host.
 
 pub mod codec;
+pub mod config;
 pub mod device;
 pub mod jitter;
 pub mod packet;

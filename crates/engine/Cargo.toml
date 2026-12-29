@@ -10,3 +10,4 @@ calmstream-dsp = { path = "../dsp" }
 cpal = { version = "0.18", features = ["pulseaudio", "pipewire"] }
 rubato = "0.16"
 opus = "0.4"
+rtrb = "0.3"

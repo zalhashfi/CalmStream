@@ -5,8 +5,17 @@
 //! daemon is running; `list_hosts`/`list_devices` still work for diagnosis and
 //! the stream builders return a typed [`AudioError`] instead of panicking when
 //! the daemon is unreachable.
+//!
+//! The stream callbacks are real-time safe: they only push/pop preallocated
+//! [`rtrb`] SPSC ring buffers — no locks, no allocation, no logging.
 
-use cpal::traits::{DeviceTrait, HostTrait};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
+
+/// Frames per 10 ms chunk at 48 kHz (the transport frame size).
+pub const CHUNK_FRAMES: usize = 480;
+/// Ring capacity in 10 ms chunks (2 s of buffering).
+pub const RING_CHUNKS: usize = 200;
 
 /// Why a device operation failed.
 #[derive(Debug)]
@@ -83,7 +92,7 @@ pub fn list_output_devices() -> Result<Vec<DeviceInfo>, AudioError> {
 }
 
 /// The default capture device's input config, if a daemon is running.
-pub fn default_input_config() -> Result<(cpal::StreamConfig, cpal::SampleFormat), AudioError> {
+pub fn default_input_config() -> Result<(StreamConfig, SampleFormat), AudioError> {
     let dev = cpal::default_host()
         .default_input_device()
         .ok_or(AudioError::NoDefaultDevice)?;
@@ -94,7 +103,7 @@ pub fn default_input_config() -> Result<(cpal::StreamConfig, cpal::SampleFormat)
 }
 
 /// The default playback device's output config, if a daemon is running.
-pub fn default_output_config() -> Result<(cpal::StreamConfig, cpal::SampleFormat), AudioError> {
+pub fn default_output_config() -> Result<(StreamConfig, SampleFormat), AudioError> {
     let dev = cpal::default_host()
         .default_output_device()
         .ok_or(AudioError::NoDefaultDevice)?;
@@ -102,6 +111,161 @@ pub fn default_output_config() -> Result<(cpal::StreamConfig, cpal::SampleFormat
         .default_output_config()
         .map_err(|e| AudioError::Cpal(e.to_string()))?;
     Ok((supported.config(), supported.sample_format()))
+}
+
+/// Interleaved f32 chunks of exactly [`CHUNK_FRAMES`] frames × channels.
+pub type Chunk = Vec<f32>;
+
+/// Convert one sample of any cpal format to f32.
+#[inline]
+fn to_f32<T: SizedSample + cpal::Sample>(s: T) -> f32
+where
+    f32: FromSample<T>,
+{
+    f32::from_sample(s)
+}
+
+/// Convert an f32 sample to the stream format.
+#[inline]
+fn from_f32<T>(s: f32) -> T
+where
+    T: SizedSample + cpal::Sample + FromSample<f32>,
+{
+    T::from_sample(s)
+}
+
+/// Build a capture stream that pushes fixed 10 ms chunks into `producer`.
+///
+/// `channels` is the interleaved channel count of `config`; the chunk size is
+/// `CHUNK_FRAMES * channels`. The callback never allocates or locks: it fills
+/// a stack scratch buffer and pushes full chunks into the SPSC ring.
+pub fn build_capture_stream<T>(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    channels: usize,
+    mut producer: rtrb::Producer<f32>,
+) -> Result<cpal::Stream, AudioError>
+where
+    T: SizedSample + Send + 'static + cpal::Sample,
+    f32: FromSample<T>,
+{
+    let chunk_len = CHUNK_FRAMES * channels;
+    let mut scratch = vec![0.0f32; chunk_len];
+    let mut filled = 0usize;
+    let err_fn = |e| eprintln!("capture stream error: {e}");
+    let stream = device
+        .build_input_stream::<T, _, _>(
+            *config,
+            move |data: &[T], _: &cpal::InputCallbackInfo| {
+                // Push complete 10 ms chunks; drop what does not fit (the
+                // ring is sized for 2 s, so this only happens on a stall).
+                let mut i = 0;
+                while i < data.len() {
+                    let take = (chunk_len - filled).min(data.len() - i);
+                    for (k, &s) in data[i..i + take].iter().enumerate() {
+                        scratch[filled + k] = to_f32(s);
+                    }
+                    filled += take;
+                    i += take;
+                    if filled == chunk_len {
+                        if producer.slots() >= chunk_len {
+                            for &v in &scratch[..] {
+                                let _ = producer.push(v);
+                            }
+                        }
+                        filled = 0;
+                    }
+                }
+            },
+            err_fn,
+            None,
+        )
+        .map_err(|e| AudioError::Cpal(e.to_string()))?;
+    stream.play().map_err(|e| AudioError::Cpal(e.to_string()))?;
+    Ok(stream)
+}
+
+/// Build a playback stream that pulls 10 ms chunks from `consumer`.
+///
+/// When the ring is empty the callback writes silence (underrun); the count
+/// is not tracked here (the consumer thread observes fill level).
+pub fn build_output_stream<T>(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    mut consumer: rtrb::Consumer<f32>,
+) -> Result<cpal::Stream, AudioError>
+where
+    T: SizedSample + Send + 'static + cpal::Sample,
+    T: FromSample<f32>,
+{
+    let err_fn = |e| eprintln!("output stream error: {e}");
+    let stream = device
+        .build_output_stream::<T, _, _>(
+            *config,
+            move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                // One pop per output sample; when the ring runs dry the rest
+                // of the buffer is silence (cpal pre-fills zero, we still
+                // write it explicitly so a reused buffer cannot leak).
+                let mut underrun = false;
+                for s in data.iter_mut() {
+                    if underrun {
+                        *s = from_f32(0.0);
+                        continue;
+                    }
+                    match consumer.pop() {
+                        Ok(v) => *s = from_f32(v),
+                        Err(_) => {
+                            underrun = true;
+                            *s = from_f32(0.0);
+                        }
+                    }
+                }
+            },
+            err_fn,
+            None,
+        )
+        .map_err(|e| AudioError::Cpal(e.to_string()))?;
+    stream.play().map_err(|e| AudioError::Cpal(e.to_string()))?;
+    Ok(stream)
+}
+
+/// Build a capture stream for the device's actual sample format, converting
+/// every sample to f32 in the callback.
+pub fn capture_stream(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    sample_format: SampleFormat,
+    channels: usize,
+    producer: rtrb::Producer<f32>,
+) -> Result<cpal::Stream, AudioError> {
+    match sample_format {
+        SampleFormat::F32 => build_capture_stream::<f32>(device, config, channels, producer),
+        SampleFormat::I16 => build_capture_stream::<i16>(device, config, channels, producer),
+        SampleFormat::U16 => build_capture_stream::<u16>(device, config, channels, producer),
+        SampleFormat::I32 => build_capture_stream::<i32>(device, config, channels, producer),
+        other => Err(AudioError::Cpal(format!(
+            "unsupported capture sample format {other:?}"
+        ))),
+    }
+}
+
+/// Build a playback stream for the device's actual sample format, converting
+/// f32 samples to the device format in the callback.
+pub fn output_stream(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    sample_format: SampleFormat,
+    consumer: rtrb::Consumer<f32>,
+) -> Result<cpal::Stream, AudioError> {
+    match sample_format {
+        SampleFormat::F32 => build_output_stream::<f32>(device, config, consumer),
+        SampleFormat::I16 => build_output_stream::<i16>(device, config, consumer),
+        SampleFormat::U16 => build_output_stream::<u16>(device, config, consumer),
+        SampleFormat::I32 => build_output_stream::<i32>(device, config, consumer),
+        other => Err(AudioError::Cpal(format!(
+            "unsupported playback sample format {other:?}"
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -121,5 +285,34 @@ mod tests {
         // or returns a typed error — never a panic.
         let r = list_input_devices();
         assert!(r.is_ok() || matches!(r, Err(AudioError::Cpal(_))));
+    }
+
+    /// Runs only when a daemon with a monitor source is present (the
+    /// developer host); skips cleanly otherwise so CI stays hermetic.
+    #[test]
+    fn capture_stream_delivers_chunks_when_a_daemon_is_running() {
+        let Ok((cfg, fmt)) = default_input_config() else {
+            return; // no daemon: nothing to exercise
+        };
+        let host = cpal::default_host();
+        let Ok(devices) = host.input_devices() else {
+            return;
+        };
+        let Some(dev) = devices.into_iter().find(|d| {
+            d.description()
+                .map(|x| x.to_string().contains("CalmStream_Output"))
+                .unwrap_or(false)
+        }) else {
+            return; // daemon without our null sink
+        };
+        let (prod, mut cons) = rtrb::RingBuffer::<f32>::new(480 * 2 * 10);
+        let stream = capture_stream(&dev, &cfg, fmt, cfg.channels as usize, prod).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        drop(stream);
+        let mut got = 0usize;
+        while cons.pop().is_ok() {
+            got += 1;
+        }
+        assert!(got > 0, "capture callback produced no samples");
     }
 }

@@ -10,8 +10,10 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use calmstream_dsp::Chain;
+use cpal::traits::DeviceTrait;
 
-use crate::codec::{AudioDecoder, AudioEncoder, FRAME_SAMPLES};
+use crate::codec::{AudioDecoder, AudioEncoder, BitrateAdapter, FRAME_SAMPLES};
+use crate::device;
 use crate::jitter::{JitterBuffer, LatencyProfile};
 use crate::packet::{Control, PacketKind};
 use crate::resample::{DriftControl, Resampler};
@@ -19,6 +21,9 @@ use crate::transport::Transport;
 
 /// How long the receiver waits for the first audio before giving up.
 const PREBUFFER_DEADLINE: Duration = Duration::from_millis(500);
+/// Device mode: the sender needs time to open its capture stream and fill
+/// the first 30 ms prebuffer, so wait longer for the first packet.
+const DEVICE_PREBUFFER_DEADLINE: Duration = Duration::from_secs(5);
 /// Poll interval during playout (10 ms frames arrive at real-time pace).
 const PLAYOUT_POLL: Duration = Duration::from_millis(20);
 /// Gaps longer than this many frames start the cosine fade-out.
@@ -72,12 +77,36 @@ pub fn send_wav(transport: &mut Transport, wav: &[u8]) -> io::Result<(u16, u32, 
     let frame_len = FRAME_SAMPLES * channels as usize;
     let mut pkt = [0u8; crate::codec::MAX_PACKET];
     let mut sent = 0usize;
+    let mut adapter = BitrateAdapter::new(crate::codec::DEFAULT_BITRATE as u32 / 1000);
+    let mut report_buf = [0u8; crate::packet::MAX_BODY];
+    // Reports are advisory; never block the sender waiting for one.
+    transport.set_nonblocking()?;
+    let poll_reports = |transport: &mut Transport,
+                        enc: &mut AudioEncoder,
+                        adapter: &mut BitrateAdapter,
+                        buf: &mut [u8]| {
+        while let Ok(Some(h)) = transport.recv(buf) {
+            if h.kind != PacketKind::Control {
+                continue;
+            }
+            let n = transport.last_body_len();
+            if let Some(Control::Report { loss_permille, .. }) = Control::decode(&buf[..n]) {
+                if let Some(kbps) = adapter.update(loss_permille) {
+                    let _ = enc.set_bitrate_kbps(kbps);
+                }
+                // FR-2.3: tell Opus the expected loss (percent) so it can
+                // spend bits on in-band FEC.
+                let _ = enc.set_packet_loss_perc(i32::from(loss_permille / 10));
+            }
+        }
+    };
 
     if sample_rate == 48_000 {
         let mut frame = vec![0i16; frame_len];
         for chunk in pcm.chunks(frame_len) {
             frame.fill(0);
             frame[..chunk.len()].copy_from_slice(chunk);
+            poll_reports(transport, &mut enc, &mut adapter, &mut report_buf);
             let n = enc
                 .encode(&frame, &mut pkt)
                 .map_err(|e| io::Error::other(format!("opus encode: {e}")))?;
@@ -110,6 +139,7 @@ pub fn send_wav(transport: &mut Transport, wav: &[u8]) -> io::Result<(u16, u32, 
             while pending.len() - start >= frame_len {
                 pcm_out.copy_from_slice(&pending[start..start + frame_len]);
                 start += frame_len;
+                poll_reports(transport, &mut enc, &mut adapter, &mut report_buf);
                 let n = enc
                     .encode(&pcm_out, &mut pkt)
                     .map_err(|e| io::Error::other(format!("opus encode: {e}")))?;
@@ -132,6 +162,7 @@ pub fn send_wav(transport: &mut Transport, wav: &[u8]) -> io::Result<(u16, u32, 
     // Normal end of stream: the receiver stops after draining the buffer
     // instead of waiting for a prebuffer deadline.
     transport.send_control(&Control::Bye)?;
+    transport.set_blocking()?;
     Ok((channels, sample_rate, sent))
 }
 
@@ -211,12 +242,22 @@ pub fn receive_wav(
     // Cosine fade-out state for gaps longer than PLC_FRAMES.
     let mut fade_pos = 0usize;
     let mut fading = false;
+    // M1.5: receiver report once per second (loss + arrival jitter).
+    let mut last_report = Instant::now();
+    let mut last_arrival: Option<Instant> = None;
+    let mut jitter_ms = 0.0f64;
     while produced < frames {
         if !bye {
             match transport.recv(&mut body)? {
                 Some(h) if h.kind == PacketKind::Audio => {
                     let n = transport.last_body_len();
                     jb.push(h.seq, &body[..n]);
+                    let now = Instant::now();
+                    if let Some(prev) = last_arrival {
+                        let dt_ms = now.duration_since(prev).as_secs_f64() * 1000.0;
+                        jitter_ms = jitter_ms * 0.9 + (dt_ms - 10.0).abs() * 0.1;
+                    }
+                    last_arrival = Some(now);
                 }
                 Some(h) if h.kind == PacketKind::Control => {
                     let n = transport.last_body_len();
@@ -226,6 +267,13 @@ pub fn receive_wav(
                 }
                 Some(_) | None => {}
             }
+        }
+        if last_report.elapsed() >= Duration::from_secs(1) {
+            last_report = Instant::now();
+            let _ = transport.send_control(&Control::Report {
+                loss_permille: jb.loss_permille(),
+                jitter_ms: jitter_ms.round().clamp(0.0, 65535.0) as u16,
+            });
         }
         // Sender said Bye: stop once the jitter buffer is drained.
         if bye && jb.buffered() == 0 {
@@ -325,6 +373,476 @@ fn parse_wav(wav: &[u8]) -> io::Result<(u16, u32, Vec<i16>)> {
         .map(|c| i16::from_le_bytes(*c))
         .collect();
     Ok((channels, rate, pcm))
+}
+
+/// Summary of a device-path send.
+#[derive(Debug, Clone)]
+pub struct SendStats {
+    pub channels: u16,
+    pub device_rate: u32,
+    pub frames_sent: usize,
+    pub bitrate_kbps: u32,
+}
+
+/// Options for [`receive_device`].
+#[derive(Debug, Clone, Copy)]
+pub struct ReceiveOpts {
+    pub profile: LatencyProfile,
+    pub ceiling_dbtp: f32,
+    pub volume_pct: f32,
+    pub rate_override: Option<u32>,
+    pub max_seconds: Option<f64>,
+    pub stats: bool,
+}
+
+/// Summary of a device-path receive.
+#[derive(Debug, Clone)]
+pub struct RecvStats {
+    pub frames_out: usize,
+    pub out_rate: u32,
+    pub agc_db: f32,
+    pub gain_reduction_db: f32,
+    pub thermal: bool,
+    pub nan_sanitized: u64,
+    pub peak_dbfs: f32,
+    pub truepeak_dbtp: f32,
+    pub loss_permille: u16,
+}
+
+/// Send captured audio from a cpal input device over UDP.
+///
+/// The capture stream pushes 10 ms chunks into an rtrb SPSC ring; this loop
+/// resamples the device's native rate to 48 kHz, encodes Opus frames, and
+/// sends them at real-time pace. Receiver reports are polled non-blocking
+/// between frames to adapt the bitrate and FEC hint.
+pub fn send_device(
+    transport: &mut Transport,
+    device_query: Option<&str>,
+    max_seconds: Option<f64>,
+    initial_kbps: u32,
+) -> io::Result<SendStats> {
+    let (dev, cfg, fmt) =
+        device::open_input(device_query).map_err(|e| io::Error::other(e.to_string()))?;
+    let rate = cfg.sample_rate;
+    let dev_ch = cfg.channels as usize;
+    if dev_ch == 0 || dev_ch > 2 {
+        return Err(io::Error::other(format!(
+            "capture device has {dev_ch} channels; only mono/stereo is supported"
+        )));
+    }
+    let channels = dev_ch as u16;
+    let chunk_frames = (rate / 100).max(1) as usize;
+    let chunk_len = chunk_frames * dev_ch;
+    let (producer, mut consumer) = rtrb::RingBuffer::<f32>::new(chunk_len * device::RING_CHUNKS);
+    let _stream = device::capture_stream(&dev, &cfg, fmt, dev_ch, producer)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+
+    let mut enc =
+        AudioEncoder::new(channels).map_err(|e| io::Error::other(format!("opus encoder: {e}")))?;
+    let mut adapter = BitrateAdapter::new(initial_kbps);
+    let _ = enc.set_bitrate_kbps(adapter.kbps());
+    let mut rs = if rate != 48_000 {
+        Some(
+            Resampler::to_48k(rate, dev_ch)
+                .map_err(|e| io::Error::other(format!("resampler: {e}")))?,
+        )
+    } else {
+        None
+    };
+    let frame_len = FRAME_SAMPLES * dev_ch;
+    let mut rs_buf = vec![
+        0.0f32;
+        rs.as_ref()
+            .map(|r| r.output_frames_max() * dev_ch)
+            .unwrap_or(0)
+    ];
+    let mut chunk = vec![0.0f32; chunk_len];
+    let mut frame = vec![0i16; frame_len];
+    let mut pending: Vec<i16> = Vec::new();
+    let mut pkt = [0u8; crate::codec::MAX_PACKET];
+    let mut report_buf = [0u8; crate::packet::MAX_BODY];
+    let mut sent = 0usize;
+
+    transport.set_nonblocking()?;
+    let t0 = Instant::now();
+    let deadline = max_seconds.map(|s| t0 + Duration::from_secs_f64(s));
+
+    'outer: loop {
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            break;
+        }
+        // Poll receiver reports (non-blocking; loss is advisory).
+        while let Ok(Some(h)) = transport.recv(&mut report_buf) {
+            if h.kind == PacketKind::Control {
+                let n = transport.last_body_len();
+                if let Some(Control::Report { loss_permille, .. }) =
+                    Control::decode(&report_buf[..n])
+                {
+                    if let Some(kbps) = adapter.update(loss_permille) {
+                        let _ = enc.set_bitrate_kbps(kbps);
+                    }
+                    let _ = enc.set_packet_loss_perc(i32::from(loss_permille / 10));
+                }
+            }
+        }
+        // Gather one 10 ms chunk of captured audio.
+        let mut got = 0usize;
+        while got < chunk_len {
+            match consumer.pop() {
+                Ok(v) => {
+                    chunk[got] = v;
+                    got += 1;
+                }
+                Err(_) => {
+                    if let Some(dl) = deadline
+                        && Instant::now() >= dl
+                    {
+                        break 'outer;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        if let Some(r) = rs.as_mut() {
+            let n = r.process(&chunk, &mut rs_buf);
+            if n == 0 {
+                continue;
+            }
+            pending.reserve(n * dev_ch);
+            for &s in &rs_buf[..n * dev_ch] {
+                pending.push((s.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+            }
+            let mut start = 0;
+            while pending.len() - start >= frame_len {
+                frame.copy_from_slice(&pending[start..start + frame_len]);
+                start += frame_len;
+                let n = enc
+                    .encode(&frame, &mut pkt)
+                    .map_err(|e| io::Error::other(format!("opus encode: {e}")))?;
+                transport.send_audio(&pkt[..n])?;
+                sent += 1;
+            }
+            pending.drain(..start);
+        } else {
+            AudioEncoder::f32_to_i16(&chunk, &mut frame);
+            let n = enc
+                .encode(&frame, &mut pkt)
+                .map_err(|e| io::Error::other(format!("opus encode: {e}")))?;
+            transport.send_audio(&pkt[..n])?;
+            sent += 1;
+        }
+    }
+    // Flush any partial resampled frame so the receiver hears the tail.
+    if !pending.is_empty() {
+        frame.fill(0);
+        let rest = pending.len().min(frame_len);
+        frame[..rest].copy_from_slice(&pending[..rest]);
+        let n = enc
+            .encode(&frame, &mut pkt)
+            .map_err(|e| io::Error::other(format!("opus encode: {e}")))?;
+        transport.send_audio(&pkt[..n])?;
+        sent += 1;
+    }
+    transport.send_control(&Control::Bye)?;
+    transport.set_blocking()?;
+    Ok(SendStats {
+        channels,
+        device_rate: rate,
+        frames_sent: sent,
+        bitrate_kbps: adapter.kbps(),
+    })
+}
+
+/// Receive audio over UDP and play it on a cpal output device through the DSP
+/// protection chain.
+///
+/// Resamples 48 kHz -> device rate BEFORE the chain so the limiter stays the
+/// last stage. Prints one live stats line per second to stderr when `stats`
+/// is true, and sends a receiver report every second.
+pub fn receive_device(
+    transport: &mut Transport,
+    device_query: Option<&str>,
+    opts: ReceiveOpts,
+) -> io::Result<RecvStats> {
+    let ReceiveOpts {
+        profile,
+        ceiling_dbtp,
+        volume_pct,
+        rate_override,
+        max_seconds,
+        stats,
+    } = opts;
+    let (dev, mut cfg, fmt) =
+        device::open_output(device_query).map_err(|e| io::Error::other(e.to_string()))?;
+    let dev_ch = cfg.channels as usize;
+    if dev_ch == 0 || dev_ch > 2 {
+        return Err(io::Error::other(format!(
+            "output device has {dev_ch} channels; only mono/stereo is supported"
+        )));
+    }
+    if let Some(r) = rate_override {
+        if !(8_000..=192_000).contains(&r) {
+            return Err(io::Error::other("rate out of range 8000..192000"));
+        }
+        if r != cfg.sample_rate {
+            // Ask the device whether it supports the requested rate.
+            dev.supported_output_configs()
+                .map_err(|e| io::Error::other(e.to_string()))?
+                .find(|range| {
+                    range.channels() == cfg.channels
+                        && range.sample_format() == fmt
+                        && range.min_sample_rate() <= r
+                        && r <= range.max_sample_rate()
+                })
+                .ok_or_else(|| {
+                    io::Error::other(format!(
+                        "output device does not support {r} Hz ({} ch, {fmt:?})",
+                        cfg.channels
+                    ))
+                })?;
+            cfg.sample_rate = r;
+        }
+    }
+    let out_rate = cfg.sample_rate;
+    let out_ch = 2usize; // decoded/DSP-protected stream is stereo
+    let chunk_frames = (out_rate / 100).max(1) as usize;
+    let out_chunk_len = chunk_frames * dev_ch;
+    let (mut producer, consumer) =
+        rtrb::RingBuffer::<f32>::new(out_chunk_len * device::RING_CHUNKS);
+    let _stream = device::output_stream(&dev, &cfg, fmt, consumer)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+
+    let mut jb = JitterBuffer::new(profile);
+    let mut dec = AudioDecoder::new(out_ch as u16)
+        .map_err(|e| io::Error::other(format!("opus decoder: {e}")))?;
+    let mut rs = if out_rate != 48_000 {
+        Some(
+            Resampler::from_48k(out_rate, out_ch)
+                .map_err(|e| io::Error::other(format!("resampler: {e}")))?,
+        )
+    } else {
+        None
+    };
+    let mut chain = Chain::new(out_rate, out_ch, ceiling_dbtp, volume_pct);
+    let frame_len = FRAME_SAMPLES * out_ch;
+    let mut body = [0u8; crate::packet::MAX_BODY];
+    let mut decoded = vec![0i16; frame_len];
+    let mut pcm_f = vec![0f32; frame_len];
+    let mut rs_buf = vec![
+        0.0f32;
+        rs.as_ref()
+            .map(|r| r.output_frames_max() * out_ch)
+            .unwrap_or(0)
+    ];
+    let mut out_buf = vec![0.0f32; out_chunk_len];
+    let mut bye = false;
+    let mut drift = DriftControl::new(profile.start_delay_frames() as f32 / 2.0);
+    let mut fade_pos = 0usize;
+    let mut fading = false;
+    let mut frames_out = 0usize;
+    let mut dropped = 0u64;
+    let t0 = Instant::now();
+    let deadline = max_seconds.map(|s| t0 + Duration::from_secs_f64(s));
+
+    // Prebuffer: wait until the jitter buffer is ready, the sender says Bye,
+    // or the deadline passes.
+    let pre_deadline = Instant::now() + DEVICE_PREBUFFER_DEADLINE;
+    while !jb.ready() && !bye {
+        if Instant::now() >= pre_deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "no audio stream within the prebuffer deadline",
+            ));
+        }
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            break;
+        }
+        match transport.recv(&mut body)? {
+            Some(h) if h.kind == PacketKind::Audio => {
+                let n = transport.last_body_len();
+                jb.push(h.seq, &body[..n]);
+            }
+            Some(h) if h.kind == PacketKind::Control => {
+                let n = transport.last_body_len();
+                if Control::decode(&body[..n]) == Some(Control::Bye) {
+                    bye = true;
+                }
+            }
+            Some(_) | None => {}
+        }
+    }
+    transport.set_nonblocking()?;
+
+    // Real-time playout: one 10 ms frame per tick, packets drained in between.
+    let mut next_tick = Instant::now() + Duration::from_millis(10);
+    let mut last_report = Instant::now();
+    let mut last_stats = Instant::now();
+    let mut last_arrival: Option<Instant> = None;
+    let mut jitter_ms = 0.0f64;
+    let mut loss_permille = 0u16;
+
+    loop {
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            break;
+        }
+        // Drain packets without blocking.
+        while let Ok(Some(h)) = transport.recv(&mut body) {
+            match h.kind {
+                PacketKind::Audio => {
+                    let n = transport.last_body_len();
+                    jb.push(h.seq, &body[..n]);
+                    let now = Instant::now();
+                    if let Some(prev) = last_arrival {
+                        let dt_ms = now.duration_since(prev).as_secs_f64() * 1000.0;
+                        jitter_ms = jitter_ms * 0.9 + (dt_ms - 10.0).abs() * 0.1;
+                    }
+                    last_arrival = Some(now);
+                }
+                PacketKind::Control => {
+                    let n = transport.last_body_len();
+                    if Control::decode(&body[..n]) == Some(Control::Bye) {
+                        bye = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if bye && jb.buffered() == 0 {
+            break;
+        }
+        let now = Instant::now();
+        if now >= next_tick {
+            next_tick += Duration::from_millis(10);
+            if next_tick < now {
+                next_tick = now + Duration::from_millis(10);
+            }
+            // Produce one 10 ms frame.
+            match jb.pop(&mut body) {
+                Some(n) => {
+                    fade_pos = 0;
+                    fading = false;
+                    let _ = dec.decode(&body[..n], &mut decoded);
+                }
+                None if jb.last_gap() <= PLC_FRAMES => {
+                    let _ = dec.conceal(&mut decoded);
+                }
+                None if fade_pos < FRAME_SAMPLES => {
+                    fading = true;
+                    let _ = dec.conceal(&mut decoded);
+                }
+                None => {
+                    fading = false;
+                    decoded.fill(0);
+                }
+            }
+            AudioDecoder::i16_to_f32(&decoded, &mut pcm_f);
+            if fading {
+                cosine_fade(&mut pcm_f, out_ch, fade_pos);
+                fade_pos += FRAME_SAMPLES;
+            }
+            // Write stereo f32 into `out_buf` as device-channel interleaved
+            // samples, running the chain at the output rate.
+            let mut produced = 0usize;
+            if let Some(r) = rs.as_mut() {
+                let rel = drift.update(jb.buffered() as f32, 0.01);
+                r.set_relative_ratio(rel);
+                let n = r.process(&pcm_f, &mut rs_buf);
+                let resampled = &mut rs_buf[..n * out_ch];
+                let out_frame = ((out_rate / 100) as usize).max(1) * out_ch;
+                for chunk in resampled.chunks_mut(out_frame) {
+                    chain.process_block(chunk);
+                    let frames = chunk.len() / out_ch;
+                    if produced + frames > chunk_frames {
+                        break;
+                    }
+                    for i in 0..frames {
+                        let l = chunk[i * out_ch];
+                        let r = chunk[i * out_ch + 1];
+                        let base = (produced + i) * dev_ch;
+                        if dev_ch == 2 {
+                            out_buf[base] = l;
+                            out_buf[base + 1] = r;
+                        } else {
+                            out_buf[base] = (l + r) * 0.5;
+                        }
+                    }
+                    produced += frames;
+                }
+            } else {
+                chain.process_block(&mut pcm_f);
+                let frames = pcm_f.len() / out_ch;
+                for i in 0..frames {
+                    let l = pcm_f[i * out_ch];
+                    let r = pcm_f[i * out_ch + 1];
+                    let base = i * dev_ch;
+                    if dev_ch == 2 {
+                        out_buf[base] = l;
+                        out_buf[base + 1] = r;
+                    } else {
+                        out_buf[base] = (l + r) * 0.5;
+                    }
+                }
+                produced = frames;
+            }
+            let needed = produced * dev_ch;
+            if needed > 0 && producer.slots() >= needed {
+                for &v in &out_buf[..needed] {
+                    let _ = producer.push(v);
+                }
+            } else if needed > 0 {
+                dropped += 1;
+            }
+            frames_out += 1;
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Receiver report every second (non-blocking).
+        if last_report.elapsed() >= Duration::from_secs(1) {
+            last_report = Instant::now();
+            loss_permille = jb.loss_permille();
+            let _ = transport.send_control(&Control::Report {
+                loss_permille,
+                jitter_ms: jitter_ms.round().clamp(0.0, 65535.0) as u16,
+            });
+        }
+        if stats && last_stats.elapsed() >= Duration::from_secs(1) {
+            last_stats = Instant::now();
+            let t = chain.telemetry();
+            let latency_ms = jb.buffered() as f32 * 10.0 + calmstream_dsp::LOOKAHEAD_MS;
+            eprintln!(
+                "stats: t={:.1}s latency_ms={:.1} agc_db={:.1} gr_db={:.2} thermal={} nan={} peak_dbfs={:.2} tp_dbtp={:.2} dropped={}",
+                t0.elapsed().as_secs_f64(),
+                latency_ms,
+                chain.agc_gain_db(),
+                t.gain_reduction_db,
+                t.thermal_guard_active,
+                t.nan_sanitized,
+                t.peak_dbfs,
+                t.truepeak_dbtp,
+                dropped,
+            );
+        }
+    }
+    let _ = transport.send_control(&Control::Bye);
+    transport.set_blocking()?;
+    let t = chain.telemetry();
+    Ok(RecvStats {
+        frames_out,
+        out_rate,
+        agc_db: chain.agc_gain_db(),
+        gain_reduction_db: t.gain_reduction_db,
+        thermal: t.thermal_guard_active,
+        nan_sanitized: t.nan_sanitized,
+        peak_dbfs: t.peak_dbfs,
+        truepeak_dbtp: t.truepeak_dbtp,
+        loss_permille,
+    })
 }
 
 /// Build a WAV from interleaved i16 PCM (for tests).

@@ -54,6 +54,17 @@ impl Transport {
         self.socket.set_read_timeout(Some(timeout))
     }
 
+    /// Switch to non-blocking polling: `recv` returns `Ok(None)` immediately
+    /// when no packet is queued.
+    pub fn set_nonblocking(&self) -> io::Result<()> {
+        self.socket.set_nonblocking(true)
+    }
+
+    /// Switch back to blocking reads with the current timeout.
+    pub fn set_blocking(&self) -> io::Result<()> {
+        self.socket.set_nonblocking(false)
+    }
+
     /// Set/clear the remote peer.
     pub fn set_peer(&mut self, peer: Option<SocketAddr>) {
         self.peer = peer;
@@ -95,10 +106,9 @@ impl Transport {
         let datagram = &buf[..len];
         match packet::decode(datagram, self.session) {
             Ok(p) => {
-                // A control packet can establish the peer/session.
-                if p.header.kind == PacketKind::Control {
-                    self.peer = Some(from);
-                }
+                // Any accepted packet establishes the peer, so a receiver can
+                // send reports back to the sender without extra handshake.
+                self.peer = Some(from);
                 // Only audio is sequenced. Control/report packets carry
                 // seq 0 and are idempotent, so they must never advance the
                 // gate (or be dropped by it).

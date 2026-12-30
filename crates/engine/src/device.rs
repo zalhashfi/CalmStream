@@ -113,8 +113,112 @@ pub fn default_output_config() -> Result<(StreamConfig, SampleFormat), AudioErro
     Ok((supported.config(), supported.sample_format()))
 }
 
-/// Interleaved f32 chunks of exactly [`CHUNK_FRAMES`] frames × channels.
+/// Interleaved f32 chunks of exactly 10 ms × channels.
 pub type Chunk = Vec<f32>;
+
+/// Choose a device index from `names` for `query`.
+///
+/// Matching is case-insensitive: an exact match wins, then a substring match.
+/// The shorthand `"monitor"` prefers the monitor of the CalmStream virtual
+/// output sink (`Monitor of CalmStream_Output`), falling back to any monitor.
+pub fn select_index(names: &[String], query: &str) -> Option<usize> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    let lower: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    if q == "monitor" {
+        let target = format!(
+            "monitor of {}",
+            crate::virtual_device::OUTPUT_DESC.to_ascii_lowercase()
+        );
+        if let Some(i) = lower.iter().position(|n| *n == target) {
+            return Some(i);
+        }
+        return lower.iter().position(|n| n.contains("monitor"));
+    }
+    if let Some(i) = lower.iter().position(|n| *n == q) {
+        return Some(i);
+    }
+    lower.iter().position(|n| n.contains(&q))
+}
+
+/// Find an input device matching `query` (see [`select_index`]).
+pub fn find_input_device(query: &str) -> Result<cpal::Device, AudioError> {
+    let host = cpal::default_host();
+    let devices: Vec<cpal::Device> = host
+        .input_devices()
+        .map_err(|e| AudioError::Cpal(e.to_string()))?
+        .collect();
+    let names: Vec<String> = devices.iter().map(|d| d.to_string()).collect();
+    let idx = select_index(&names, query).ok_or_else(|| {
+        AudioError::Cpal(format!(
+            "no input device matches `{query}` (available: {})",
+            names.join(", ")
+        ))
+    })?;
+    Ok(devices[idx].clone())
+}
+
+/// Find an output device matching `query` (see [`select_index`]).
+pub fn find_output_device(query: &str) -> Result<cpal::Device, AudioError> {
+    let host = cpal::default_host();
+    let devices: Vec<cpal::Device> = host
+        .output_devices()
+        .map_err(|e| AudioError::Cpal(e.to_string()))?
+        .collect();
+    let names: Vec<String> = devices.iter().map(|d| d.to_string()).collect();
+    let idx = select_index(&names, query).ok_or_else(|| {
+        AudioError::Cpal(format!(
+            "no output device matches `{query}` (available: {})",
+            names.join(", ")
+        ))
+    })?;
+    Ok(devices[idx].clone())
+}
+
+/// Open an input device (`query = None` → default) with its native rate.
+///
+/// The stream buffer is pinned to one 10 ms period: PulseAudio's default
+/// buffer delivered chunks several seconds late, which made the jitter buffer
+/// see an empty stream.
+pub fn open_input(
+    query: Option<&str>,
+) -> Result<(cpal::Device, StreamConfig, SampleFormat), AudioError> {
+    let dev = match query {
+        Some(q) => find_input_device(q)?,
+        None => cpal::default_host()
+            .default_input_device()
+            .ok_or(AudioError::NoDefaultDevice)?,
+    };
+    let supported = dev
+        .default_input_config()
+        .map_err(|e| AudioError::Cpal(e.to_string()))?;
+    let mut cfg = supported.config();
+    cfg.buffer_size = cpal::BufferSize::Fixed((cfg.sample_rate / 100).max(1));
+    Ok((dev, cfg, supported.sample_format()))
+}
+
+/// Open an output device (`query = None` → default) with its native rate.
+///
+/// The stream buffer is pinned to one 10 ms period so playout does not add
+/// seconds of latency.
+pub fn open_output(
+    query: Option<&str>,
+) -> Result<(cpal::Device, StreamConfig, SampleFormat), AudioError> {
+    let dev = match query {
+        Some(q) => find_output_device(q)?,
+        None => cpal::default_host()
+            .default_output_device()
+            .ok_or(AudioError::NoDefaultDevice)?,
+    };
+    let supported = dev
+        .default_output_config()
+        .map_err(|e| AudioError::Cpal(e.to_string()))?;
+    let mut cfg = supported.config();
+    cfg.buffer_size = cpal::BufferSize::Fixed((cfg.sample_rate / 100).max(1));
+    Ok((dev, cfg, supported.sample_format()))
+}
 
 /// Convert one sample of any cpal format to f32.
 #[inline]
@@ -149,7 +253,9 @@ where
     T: SizedSample + Send + 'static + cpal::Sample,
     f32: FromSample<T>,
 {
-    let chunk_len = CHUNK_FRAMES * channels;
+    // 10 ms chunk at the device's native rate (441 at 44.1 kHz, 480 at 48 kHz).
+    let chunk_frames = (config.sample_rate / 100).max(1) as usize;
+    let chunk_len = chunk_frames * channels;
     let mut scratch = vec![0.0f32; chunk_len];
     let mut filled = 0usize;
     let err_fn = |e| eprintln!("capture stream error: {e}");
@@ -271,6 +377,31 @@ pub fn output_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn select_index_matches_exact_then_substring_case_insensitively() {
+        let names = vec![
+            "Monitor of CalmStream_Output".to_string(),
+            "CalmStream_Output".to_string(),
+            "Null Output".to_string(),
+        ];
+        // Exact match wins over substring.
+        assert_eq!(select_index(&names, "CalmStream_Output"), Some(1));
+        // Case-insensitive substring.
+        assert_eq!(select_index(&names, "null"), Some(2));
+        assert_eq!(select_index(&names, "calmstream_output"), Some(1));
+        // `monitor` prefers the CalmStream output monitor.
+        assert_eq!(select_index(&names, "monitor"), Some(0));
+        // No match.
+        assert_eq!(select_index(&names, "nope"), None);
+        assert_eq!(select_index(&names, "  "), None);
+    }
+
+    #[test]
+    fn select_index_monitor_falls_back_to_any_monitor() {
+        let names = vec!["Speakers".to_string(), "Monitor of Speakers".to_string()];
+        assert_eq!(select_index(&names, "monitor"), Some(1));
+    }
 
     #[test]
     fn hosts_are_enumerated() {

@@ -6,6 +6,11 @@
 
 use opus::{Application, Bitrate, Channels, Decoder, Encoder};
 
+/// Minimum adaptive bitrate in kbps (FR-2.2).
+pub const MIN_BITRATE_KBPS: u32 = 8;
+/// Maximum adaptive bitrate in kbps (FR-2.2).
+pub const MAX_BITRATE_KBPS: u32 = 96;
+
 /// Frame duration in milliseconds (fixed by the wire format).
 pub const FRAME_MS: u32 = 10;
 /// Samples per channel in one frame at 48 kHz.
@@ -40,10 +45,75 @@ impl AudioEncoder {
         self.enc.encode(pcm, out)
     }
 
+    /// Set the target bitrate in kbps (clamped to 8..=96).
+    pub fn set_bitrate_kbps(&mut self, kbps: u32) -> Result<(), opus::Error> {
+        let kbps = kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+        self.enc.set_bitrate(Bitrate::Bits((kbps * 1000) as i32))
+    }
+
+    /// Tell the encoder the expected packet loss (percent, 0..=100) so Opus
+    /// can spend bits on in-band FEC.
+    pub fn set_packet_loss_perc(&mut self, perc: i32) -> Result<(), opus::Error> {
+        self.enc.set_packet_loss_perc(perc.clamp(0, 100))
+    }
+
     /// Interleaved f32 [-1, 1] -> i16 PCM (clamped).
     pub fn f32_to_i16(input: &[f32], out: &mut [i16]) {
         for (o, &s) in out.iter_mut().zip(input) {
             *o = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        }
+    }
+}
+
+/// Adaptive bitrate controller driven by receiver reports (FR-2.2).
+///
+/// AIMD: loss above 100 permille multiplies the bitrate by 0.75 (min 8 kbps);
+/// loss below 20 permille for three consecutive reports multiplies it by 1.25
+/// (max 96 kbps). Changes smaller than 10 % are ignored (hysteresis).
+#[derive(Debug, Clone)]
+pub struct BitrateAdapter {
+    kbps: u32,
+    low_streak: u32,
+}
+
+impl BitrateAdapter {
+    /// Build an adapter starting at `kbps` (clamped to 8..=96).
+    pub fn new(kbps: u32) -> Self {
+        Self {
+            kbps: kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS),
+            low_streak: 0,
+        }
+    }
+
+    /// Current bitrate in kbps.
+    pub fn kbps(&self) -> u32 {
+        self.kbps
+    }
+
+    /// Feed one receiver report's loss (per-mille). Returns the new bitrate
+    /// when it changed, `None` when it stayed the same.
+    pub fn update(&mut self, loss_permille: u16) -> Option<u32> {
+        let proposed = if loss_permille > 100 {
+            self.low_streak = 0;
+            ((self.kbps * 3) / 4).max(MIN_BITRATE_KBPS)
+        } else if loss_permille < 20 {
+            self.low_streak += 1;
+            if self.low_streak >= 3 {
+                self.low_streak = 0;
+                ((self.kbps * 5) / 4).min(MAX_BITRATE_KBPS)
+            } else {
+                self.kbps
+            }
+        } else {
+            self.low_streak = 0;
+            self.kbps
+        };
+        let change = proposed.abs_diff(self.kbps) as f64 / self.kbps.max(1) as f64;
+        if proposed != self.kbps && change >= 0.10 {
+            self.kbps = proposed;
+            Some(proposed)
+        } else {
+            None
         }
     }
 }
@@ -121,6 +191,30 @@ mod tests {
             "decoded energy too low: {out_energy} vs {in_energy}"
         );
         pcm.clear();
+    }
+
+    #[test]
+    fn bitrate_adapter_aimd_down_and_up_with_clamps() {
+        let mut a = BitrateAdapter::new(64);
+        // Loss > 100 permille: x0.75.
+        assert_eq!(a.update(150), Some(48));
+        assert_eq!(a.kbps(), 48);
+        // Loss < 20 permille: three consecutive reports to step up.
+        assert_eq!(a.update(5), None);
+        assert_eq!(a.update(5), None);
+        assert_eq!(a.update(5), Some(60));
+        // Mid loss resets the low streak and holds.
+        assert_eq!(a.update(50), None);
+        assert_eq!(a.kbps(), 60);
+        // Never below 8 or above 96.
+        let mut low = BitrateAdapter::new(8);
+        assert_eq!(low.update(500), None);
+        assert_eq!(low.kbps(), 8);
+        let mut high = BitrateAdapter::new(96);
+        for _ in 0..3 {
+            let _ = high.update(0);
+        }
+        assert_eq!(high.kbps(), 96);
     }
 
     #[test]

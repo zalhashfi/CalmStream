@@ -286,6 +286,11 @@ impl Chain {
         self.telemetry
     }
 
+    /// Current AGC gain in dB (<= 0), for live telemetry.
+    pub fn agc_gain_db(&self) -> f32 {
+        self.agc.gain_db()
+    }
+
     /// Sample rate this chain was built for.
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate as u32

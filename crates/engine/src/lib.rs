@@ -1,23 +1,25 @@
 //! CalmStream transport primitives: wire framing and the receiver jitter
 //! buffer.
 //!
-//! These are the parts of `.planning/ROADMAP.md` M1 that do not need audio
-//! hardware or `libopus` (so they build and test anywhere):
-//!
 //! - [`packet`] — the single-port UDP wire format
 //!   (`magic | version | type | session_id | seq`), ≤ 1200 B, with sequence
 //!   logic that tolerates reordering and rejects a sequence jump without a
 //!   cooldown.
 //! - [`jitter`] — the 256-slot wrapping jitter buffer that sits before decode
 //!   and reports PLC gaps for the loss concealment stage.
-//!
-//! Capture (`cpal`), Opus (`opus 0.4`), resampling (`rubato`), the DSP chain
-//! and the receive/play threads are layered on top once `cmake`, `pkg-config`
-//! and `pactl` are available on the host.
+//! - [`codec`] — Opus encode/decode with PLC and in-band FEC, plus the
+//!   adaptive bitrate controller.
+//! - [`device`] — `cpal` capture/output streams over `rtrb` SPSC rings.
+//! - [`transport`] — the single-port UDP socket with peer pinning.
+//! - [`pipeline`] — the sender/receiver loops (WAV and audio-device modes).
+//! - [`config`] — the validated `config.json` store.
+//! - [`virtual_device`] — PulseAudio virtual devices via `pactl`.
+//! - [`interrupt`] — the SIGINT/SIGTERM flag for graceful shutdown.
 
 pub mod codec;
 pub mod config;
 pub mod device;
+pub mod interrupt;
 pub mod jitter;
 pub mod packet;
 pub mod pipeline;

@@ -1,8 +1,8 @@
 //! CalmStream CLI — see `spec/SPEC.md` for the contract this binary must meet.
 //!
 //! `dsp` and `guard` run the `calmstream-dsp` protection chain over a PCM WAV
-//! file and report what it did. `send`/`recv` (capture, Opus, UDP) land in the
-//! M1 transport spike.
+//! file and report what it did. `send`/`recv` relay audio over UDP (WAV file
+//! loopback or audio devices) through Opus and the protection chain.
 
 use std::process::ExitCode;
 
@@ -20,6 +20,7 @@ const USAGE: &str = "usage: calmstream dsp <in.wav> <out.wav> [--ceiling dBTP] [
                      calmstream --version";
 
 fn main() -> ExitCode {
+    calmstream_engine::interrupt::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
@@ -312,9 +313,11 @@ fn run_virtual(args: &[String]) -> Result<(), String> {
             println!("modules: {:?}", devices.module_ids());
             println!("press Ctrl-C to unload them");
             // Hold the devices until interrupted; Drop unloads them.
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(60));
+            while !calmstream_engine::interrupt::requested() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
+            drop(devices);
+            Ok(())
         }
         other => Err(format!(
             "unknown virtual action `{other}` (expected setup|teardown|cleanup)"
@@ -322,10 +325,15 @@ fn run_virtual(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// `calmstream config [--init]` — show (or create) the config file.
+/// `calmstream config [--init] [--config <path>]` — show (or create) the
+/// config file.
 fn run_config(args: &[String]) -> Result<(), String> {
     use calmstream_engine::config;
-    let path = config::config_path();
+    let path = if let Some(i) = args.iter().position(|a| a == "--config") {
+        std::path::PathBuf::from(args.get(i + 1).ok_or("--config needs a value")?)
+    } else {
+        config::config_path()
+    };
     if args.iter().any(|a| a == "--init") {
         let (cfg, report) = config::load(&path).map_err(|e| e.to_string())?;
         config::save(&path, &cfg).map_err(|e| e.to_string())?;
@@ -348,8 +356,14 @@ fn run_config(args: &[String]) -> Result<(), String> {
 }
 
 /// `calmstream devices` — list input/output devices on the default host.
-fn run_devices(_args: &[String]) -> Result<(), String> {
+fn run_devices(args: &[String]) -> Result<(), String> {
     use calmstream_engine::device;
+    if !args.is_empty() {
+        return Err(format!(
+            "usage: calmstream devices (got: {})",
+            args.join(" ")
+        ));
+    }
     let inputs = device::list_input_devices().map_err(|e| e.to_string())?;
     let outputs = device::list_output_devices().map_err(|e| e.to_string())?;
     println!("input devices:");
@@ -399,7 +413,7 @@ fn run_send(args: &[String]) -> Result<(), String> {
     let cfg = load_cli_config(args)?;
     let mut pos = Vec::new();
     let mut session = cfg.session;
-    let mut device: Option<String> = None;
+    let mut device: Option<String> = cfg.device_name.clone();
     let mut seconds: Option<f64> = None;
     let mut bitrate = cfg.bitrate_kbps;
     let mut virtual_device = cfg.virtual_device;
@@ -416,11 +430,14 @@ fn run_send(args: &[String]) -> Result<(), String> {
             }
             "--frames" => {
                 i += 1;
-                let _: usize = args
+                let n: usize = args
                     .get(i)
                     .ok_or("--frames needs a value")?
                     .parse()
                     .map_err(|_| "bad --frames")?;
+                if n == 0 || n > 6_000 {
+                    return Err(format!("--frames out of range 1..6000: {n}"));
+                }
             }
             "--device" => {
                 i += 1;
@@ -445,32 +462,65 @@ fn run_send(args: &[String]) -> Result<(), String> {
                     .ok_or("--bitrate needs a value")?
                     .parse()
                     .map_err(|_| "bad --bitrate")?;
-                if !(8..=96).contains(&bitrate) {
-                    return Err(format!("--bitrate out of range 8..96: {bitrate}"));
+                use calmstream_engine::codec::{MAX_BITRATE_KBPS, MIN_BITRATE_KBPS};
+                if !(MIN_BITRATE_KBPS..=MAX_BITRATE_KBPS).contains(&bitrate) {
+                    return Err(format!(
+                        "--bitrate out of range {MIN_BITRATE_KBPS}..{MAX_BITRATE_KBPS}: {bitrate}"
+                    ));
                 }
             }
             "--virtual" => virtual_device = true,
-            "--config" => i += 1,
+            "--config" => {
+                i += 1;
+                if args.get(i).is_none() {
+                    return Err("--config needs a value".into());
+                }
+            }
             "--bench" => {}
             a => pos.push(a.to_string()),
         }
         i += 1;
     }
-    let addr_pos = if device.is_some() {
-        if pos.len() != 1 {
-            return Err("usage: calmstream send --device <name|monitor> <ip:port>".into());
+    if device.is_none() && (seconds.is_some() || args.iter().any(|a| a == "--bitrate")) {
+        return Err("--seconds and --bitrate require --device".into());
+    }
+    if device.is_none() && virtual_device {
+        return Err("--virtual requires --device".into());
+    }
+    let addr_owned: String = if device.is_some() {
+        match pos.as_slice() {
+            [addr] => addr.clone(),
+            [] => cfg
+                .peer
+                .clone()
+                .ok_or("usage: calmstream send --device <name|monitor> <ip:port>")?,
+            _ => return Err("usage: calmstream send --device <name|monitor> <ip:port>".into()),
         }
-        &pos[0]
     } else {
-        if pos.len() != 2 {
-            return Err(
-                "usage: calmstream send <in.wav> <ip:port> | send --device <name|monitor> <ip:port>"
-                    .into(),
-            );
+        match pos.as_slice() {
+            [_, addr] => addr.clone(),
+            [wav] => {
+                let addr = cfg
+                    .peer
+                    .clone()
+                    .ok_or("usage: calmstream send <in.wav> <ip:port>")?;
+                // Keep `pos[0]` as the WAV path.
+                let mut p = vec![wav.clone()];
+                p.push(addr.clone());
+                pos = p;
+                addr
+            }
+            _ => {
+                return Err(
+                    "usage: calmstream send <in.wav> <ip:port> | send --device <name|monitor> <ip:port>"
+                        .into(),
+                );
+            }
         }
-        &pos[1]
     };
-    let peer: std::net::SocketAddr = addr_pos.parse().map_err(|e| format!("bad address: {e}"))?;
+    let peer: std::net::SocketAddr = addr_owned
+        .parse()
+        .map_err(|e| format!("bad address: {e}"))?;
     let mut t =
         Transport::bind(([0, 0, 0, 0], 0).into(), session).map_err(|e| format!("bind: {e}"))?;
     t.set_peer(Some(peer));
@@ -554,7 +604,7 @@ fn run_recv(args: &[String]) -> Result<(), String> {
     };
     let mut session = cfg.session;
     let mut rate_override: Option<u32> = None;
-    let mut device: Option<String> = None;
+    let mut device: Option<String> = cfg.device_name.clone();
     let mut seconds: Option<f64> = None;
     let mut stats = true;
     let mut i = 0;
@@ -579,6 +629,9 @@ fn run_recv(args: &[String]) -> Result<(), String> {
                     .ok_or("--frames needs a value")?
                     .parse()
                     .map_err(|_| "bad --frames")?;
+                if frames == 0 || frames > 6_000 {
+                    return Err(format!("--frames out of range 1..6000: {frames}"));
+                }
             }
             "--ceiling" => {
                 i += 1;
@@ -634,30 +687,59 @@ fn run_recv(args: &[String]) -> Result<(), String> {
                 seconds = Some(v);
             }
             "--no-stats" => stats = false,
-            "--config" => i += 1,
+            "--config" => {
+                i += 1;
+                if args.get(i).is_none() {
+                    return Err("--config needs a value".into());
+                }
+            }
             "--bench" => {}
             a => pos.push(a.to_string()),
         }
         i += 1;
     }
-    let addr_pos = if device.is_some() {
-        if pos.len() != 1 {
-            return Err("usage: calmstream recv --device <name> <bind:ip:port>".into());
+    if device.is_none() && args.iter().any(|a| a == "--no-stats") {
+        return Err("--no-stats requires --device".into());
+    }
+    let addr_owned: String = if device.is_some() {
+        match pos.as_slice() {
+            [addr] => addr.clone(),
+            [] => cfg
+                .peer
+                .clone()
+                .ok_or("usage: calmstream recv --device <name> <bind:ip:port>")?,
+            _ => return Err("usage: calmstream recv --device <name> <bind:ip:port>".into()),
         }
-        &pos[0]
     } else {
-        if pos.len() != 2 {
-            return Err(
-                "usage: calmstream recv <out.wav> <ip:port> | recv --device <name> <bind:ip:port>"
-                    .into(),
-            );
+        match pos.as_slice() {
+            [_, addr] => addr.clone(),
+            [wav] => {
+                let addr = cfg
+                    .peer
+                    .clone()
+                    .ok_or("usage: calmstream recv <out.wav> <ip:port>")?;
+                let mut p = vec![wav.clone()];
+                p.push(addr.clone());
+                pos = p;
+                addr
+            }
+            _ => {
+                return Err(
+                    "usage: calmstream recv <out.wav> <ip:port> | recv --device <name> <bind:ip:port>"
+                        .into(),
+                );
+            }
         }
-        &pos[1]
     };
-    let bind: std::net::SocketAddr = addr_pos.parse().map_err(|e| format!("bad address: {e}"))?;
+    let bind: std::net::SocketAddr = addr_owned
+        .parse()
+        .map_err(|e| format!("bad address: {e}"))?;
     let mut t = Transport::bind(bind, session).map_err(|e| format!("bind: {e}"))?;
 
     if let Some(dev) = device {
+        if args.iter().any(|a| a == "--bench") {
+            return Err("--bench is only supported in WAV receive mode".into());
+        }
         let t0 = std::time::Instant::now();
         let stats_out = calmstream_engine::pipeline::receive_device(
             &mut t,
@@ -666,6 +748,7 @@ fn run_recv(args: &[String]) -> Result<(), String> {
                 profile,
                 ceiling_dbtp: ceiling,
                 volume_pct: volume,
+                agc_enabled: cfg.agc_enabled,
                 rate_override,
                 max_seconds: seconds,
                 stats,

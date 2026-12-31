@@ -6,11 +6,10 @@ speaker-protection DSP chain before it reaches the output device. Every stream
 is protected by default: a lookahead true-peak limiter is always the last
 stage, so no input can exceed the configured ceiling.
 
-This spec covers the deterministic harness (M1 milestone, no audio hardware
-needed): the `dsp` and `guard` subcommands that run the protection chain over a
-PCM file and report what it did. The `send`/`recv` subcommands (capture, Opus,
-UDP transport) are tracked in `.planning/ROADMAP.md` and land in the M1
-transport spike.
+This spec covers the deterministic harness (no audio hardware needed): the
+`dsp` and `guard` subcommands that run the protection chain over a PCM file and
+report what it did. The `send`/`recv` subcommands (capture, Opus, UDP transport)
+are covered separately by the engine tests.
 
 ## Inputs
 
@@ -56,11 +55,11 @@ transport spike.
 
 ## Out of scope
 
-- `send` / `recv` (audio capture, Opus, UDP) — M1 transport spike.
+- `send` / `recv` (audio capture, Opus, UDP) — out of scope for this harness.
 - The `egui` UI — M2.
 - Encryption / pairing — M3.
 
 ## Open questions
 
-- [x] none open: the M1 transport (Opus/UDP) is out of scope here by design;
+- [x] none open: the transport (Opus/UDP) is out of scope here by design;
   every question this spec can answer is answered.

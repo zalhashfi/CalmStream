@@ -3,7 +3,7 @@
 //! Capture devices run at 44.1/48/96 kHz; the wire format and Opus are fixed
 //! at 48 kHz. `rubato`'s fixed-ratio sinc resampler converts capture to 48 kHz
 //! before encode, and the receiver's drift correction uses the same machinery
-//! with a small ratio adjustment before the limiter (see ROADMAP M1).
+//! with a small ratio adjustment before the limiter.
 //!
 //! All working buffers are preallocated at construction: `process` never
 //! allocates, so the resampler can run on the audio thread.

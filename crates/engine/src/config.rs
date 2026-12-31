@@ -1,6 +1,5 @@
 //! `config.json`: single-writer, atomic, validated, symlink-refusing.
 //!
-//! FR-8 / D10:
 //! - path: `$CALMSTREAM_CONFIG`, else `$XDG_CONFIG_HOME/calmstream/config.json`,
 //!   else `~/.config/calmstream/config.json`;
 //! - mode `0600`, symlinks refused at every step;
@@ -9,7 +8,8 @@
 //!   to `config.json.bak` before defaults are used;
 //! - strict validation/clamping (`ceiling_dbtp` in −6..0, `volume_pct` in
 //!   0..150, rejects `NaN`/`Inf`, illegal negatives);
-//! - `bypass` is never persisted (protection is always ON at startup).
+//! - `bypass` is never persisted (protection is always ON at startup);
+//! - the default session id is random per process (`random_session()`).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -65,14 +65,33 @@ pub struct Config {
     pub volume_pct: f32,
     /// AGC on/off.
     pub agc_enabled: bool,
-    /// Opus bitrate in kbps, 8..96 (M1.5 adaptive range; stored now).
+    /// Opus bitrate in kbps, 8..96.
     pub bitrate_kbps: u32,
     /// Optional device name.
     pub device_name: Option<String>,
     /// Create the virtual PulseAudio devices on start.
     pub virtual_device: bool,
-    // `bypass` is deliberately NOT a field: FR-4.9 says protection is always
-    // ON at startup and the bypass flag is never persisted.
+    // `bypass` is deliberately NOT a field: protection is always ON at
+    // startup and the bypass flag is never persisted.
+}
+
+/// Random 32-bit session id derived from process entropy.
+///
+/// A fixed default would let any LAN host inject audio, forge `Bye`, or
+/// poison the bitrate feedback by guessing the constant.
+pub fn random_session() -> u32 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = RandomState::new().build_hasher();
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
+    h.write_u32(std::process::id());
+    let v = h.finish() as u32;
+    if v == 0 { 1 } else { v }
 }
 
 impl Default for Config {
@@ -81,7 +100,7 @@ impl Default for Config {
             schema_version: SCHEMA_VERSION,
             role: Role::default(),
             peer: None,
-            session: 0xCA15,
+            session: random_session(),
             profile: Profile::default(),
             ceiling_dbtp: DEFAULT_CEILING,
             volume_pct: DEFAULT_VOLUME,
@@ -229,8 +248,8 @@ pub fn load(path: &Path) -> io::Result<(Config, LoadReport)> {
 pub fn save(path: &Path, cfg: &Config) -> io::Result<()> {
     reject_symlink(path)?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        // Parent must not be a symlink either (defends the atomic rename).
+        // Check the parent before creating it: a symlinked directory would
+        // redirect the atomic rename.
         if let Ok(meta) = fs::symlink_metadata(parent)
             && meta.file_type().is_symlink()
         {
@@ -239,6 +258,7 @@ pub fn save(path: &Path, cfg: &Config) -> io::Result<()> {
                 parent.display()
             )));
         }
+        fs::create_dir_all(parent)?;
     }
     let mut to_write = cfg.clone();
     to_write.schema_version = SCHEMA_VERSION;
@@ -246,13 +266,15 @@ pub fn save(path: &Path, cfg: &Config) -> io::Result<()> {
     validate(&mut to_write, &mut warnings);
     let json = serde_json::to_vec_pretty(&to_write)
         .map_err(|e| io::Error::other(format!("serialize config: {e}")))?;
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     {
+        // `create_new` refuses to follow an existing symlink or file; the
+        // `O_NOFOLLOW` flag adds a hard guarantee on Linux.
         let mut f = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp)?;
         f.write_all(&json)?;
         f.write_all(b"\n")?;
@@ -287,11 +309,31 @@ mod tests {
     }
 
     #[test]
+    fn default_session_is_random_and_nonzero() {
+        let a = Config::default();
+        let b = Config::default();
+        assert_ne!(a.session, 0);
+        assert_ne!(a.session, 0xCA15, "default session must not be a constant");
+        assert_ne!(a.session, b.session, "sessions must differ between runs");
+    }
+
+    #[test]
     fn missing_file_yields_defaults() {
         let dir = tempdir("missing");
         let path = dir.join("config.json");
         let (cfg, report) = load(&path).unwrap();
-        assert_eq!(cfg, Config::default());
+        let d = Config::default();
+        assert_eq!(cfg.schema_version, d.schema_version);
+        assert_eq!(cfg.role, d.role);
+        assert_eq!(cfg.peer, d.peer);
+        assert_eq!(cfg.profile, d.profile);
+        assert_eq!(cfg.ceiling_dbtp, d.ceiling_dbtp);
+        assert_eq!(cfg.volume_pct, d.volume_pct);
+        assert_eq!(cfg.agc_enabled, d.agc_enabled);
+        assert_eq!(cfg.bitrate_kbps, d.bitrate_kbps);
+        assert_eq!(cfg.device_name, d.device_name);
+        assert_eq!(cfg.virtual_device, d.virtual_device);
+        assert_ne!(cfg.session, 0);
         assert!(!report.backed_up);
         assert_eq!(cfg.schema_version, SCHEMA_VERSION);
         assert_eq!(cfg.ceiling_dbtp, -1.0);
@@ -317,10 +359,12 @@ mod tests {
         let (got, report) = load(&path).unwrap();
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         assert_eq!(got, cfg);
-        assert!(
-            !dir.join("config.json.tmp").exists(),
-            "temp file left behind"
-        );
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp file left behind: {leftovers:?}");
     }
 
     #[test]
@@ -330,7 +374,8 @@ mod tests {
         fs::write(&path, b"{ not json").unwrap();
         let (cfg, report) = load(&path).unwrap();
         assert!(report.backed_up);
-        assert_eq!(cfg, Config::default());
+        assert_eq!(cfg.schema_version, SCHEMA_VERSION);
+        assert_eq!(cfg.ceiling_dbtp, DEFAULT_CEILING);
         let bak = dir.join("config.json.bak");
         assert_eq!(fs::read(&bak).unwrap(), b"{ not json");
     }

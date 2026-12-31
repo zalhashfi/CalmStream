@@ -6,17 +6,19 @@
 
 use opus::{Application, Bitrate, Channels, Decoder, Encoder};
 
-/// Minimum adaptive bitrate in kbps (FR-2.2).
+/// Minimum adaptive bitrate in kbps.
 pub const MIN_BITRATE_KBPS: u32 = 8;
-/// Maximum adaptive bitrate in kbps (FR-2.2).
+/// Maximum adaptive bitrate in kbps.
 pub const MAX_BITRATE_KBPS: u32 = 96;
 
 /// Frame duration in milliseconds (fixed by the wire format).
 pub const FRAME_MS: u32 = 10;
 /// Samples per channel in one frame at 48 kHz.
 pub const FRAME_SAMPLES: usize = 480;
-/// Default bitrate in bits per second.
+/// Default bitrate in bits per second for stereo.
 pub const DEFAULT_BITRATE: i32 = 64_000;
+/// Default bitrate in bits per second for mono.
+pub const DEFAULT_BITRATE_MONO: i32 = 48_000;
 /// Maximum encoded packet size: bounded by the wire body limit so a high
 /// bitrate can never produce a packet `packet::encode` would reject.
 pub const MAX_PACKET: usize = crate::packet::MAX_BODY;
@@ -34,7 +36,12 @@ impl AudioEncoder {
             Channels::Stereo
         };
         let mut enc = Encoder::new(48_000, ch, Application::Audio)?;
-        enc.set_bitrate(Bitrate::Bits(DEFAULT_BITRATE))?;
+        let default_bps = if channels == 1 {
+            DEFAULT_BITRATE_MONO
+        } else {
+            DEFAULT_BITRATE
+        };
+        enc.set_bitrate(Bitrate::Bits(default_bps))?;
         enc.set_inband_fec(true)?;
         Ok(Self { enc })
     }
@@ -65,22 +72,32 @@ impl AudioEncoder {
     }
 }
 
-/// Adaptive bitrate controller driven by receiver reports (FR-2.2).
+/// Adaptive bitrate controller driven by receiver reports.
 ///
 /// AIMD: loss above 100 permille multiplies the bitrate by 0.75 (min 8 kbps);
 /// loss below 20 permille for three consecutive reports multiplies it by 1.25
-/// (max 96 kbps). Changes smaller than 10 % are ignored (hysteresis).
+/// (max 96 kbps).
 #[derive(Debug, Clone)]
 pub struct BitrateAdapter {
     kbps: u32,
+    max_kbps: u32,
     low_streak: u32,
 }
 
 impl BitrateAdapter {
-    /// Build an adapter starting at `kbps` (clamped to 8..=96).
+    /// Build an adapter starting at `kbps` (clamped to 8..=96), with the
+    /// default upper bound of 96 kbps.
     pub fn new(kbps: u32) -> Self {
+        Self::with_max(kbps, MAX_BITRATE_KBPS)
+    }
+
+    /// Build an adapter starting at `kbps` whose upper bound is `max_kbps`
+    /// (both clamped to 8..=96). The user-configured cap is never exceeded.
+    pub fn with_max(kbps: u32, max_kbps: u32) -> Self {
+        let max_kbps = max_kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
         Self {
-            kbps: kbps.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS),
+            kbps: kbps.clamp(MIN_BITRATE_KBPS, max_kbps),
+            max_kbps,
             low_streak: 0,
         }
     }
@@ -100,7 +117,7 @@ impl BitrateAdapter {
             self.low_streak += 1;
             if self.low_streak >= 3 {
                 self.low_streak = 0;
-                ((self.kbps * 5) / 4).min(MAX_BITRATE_KBPS)
+                ((self.kbps * 5) / 4).min(self.max_kbps)
             } else {
                 self.kbps
             }
@@ -108,8 +125,7 @@ impl BitrateAdapter {
             self.low_streak = 0;
             self.kbps
         };
-        let change = proposed.abs_diff(self.kbps) as f64 / self.kbps.max(1) as f64;
-        if proposed != self.kbps && change >= 0.10 {
+        if proposed != self.kbps {
             self.kbps = proposed;
             Some(proposed)
         } else {
@@ -140,6 +156,13 @@ impl AudioDecoder {
     /// Decode a packet into interleaved `i16` PCM (`FRAME_SAMPLES * channels`).
     pub fn decode(&mut self, packet: &[u8], out: &mut [i16]) -> Result<usize, opus::Error> {
         self.dec.decode(packet, out, false)
+    }
+
+    /// Recover the previous packet's in-band FEC data from `packet` (called
+    /// when the previous frame was lost). Falls back to normal decode if the
+    /// packet carries no FEC data.
+    pub fn decode_fec(&mut self, packet: &[u8], out: &mut [i16]) -> Result<usize, opus::Error> {
+        self.dec.decode(packet, out, true)
     }
 
     /// Conceal a lost frame (Opus PLC) at the same 10 ms frame size.
@@ -215,6 +238,25 @@ mod tests {
             let _ = high.update(0);
         }
         assert_eq!(high.kbps(), 96);
+        // A user cap below 96 is never exceeded when recovering.
+        let mut capped = BitrateAdapter::with_max(32, 32);
+        for _ in 0..12 {
+            let _ = capped.update(0);
+        }
+        assert_eq!(capped.kbps(), 32);
+    }
+
+    #[test]
+    fn mono_encoder_defaults_to_48kbps_and_fec_decode_works() {
+        let mut e = AudioEncoder::new(1).unwrap();
+        let mut d = AudioDecoder::new(1).unwrap();
+        let pcm = sine_pcm(FRAME_SAMPLES, 1000.0);
+        let mut pkt = [0u8; MAX_PACKET];
+        let n = e.encode(&pcm, &mut pkt).unwrap();
+        // FEC decode of a normal packet must still yield a full frame.
+        let mut out = vec![0i16; FRAME_SAMPLES];
+        let got = d.decode_fec(&pkt[..n], &mut out).unwrap();
+        assert_eq!(got, FRAME_SAMPLES);
     }
 
     #[test]

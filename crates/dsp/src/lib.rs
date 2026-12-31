@@ -1,7 +1,6 @@
 //! CalmStream speaker-protection DSP chain (pure Rust, real-time safe).
 //!
-//! The chain runs in this fixed order (never reordered — see
-//! `.planning/PROJECT.md` D8):
+//! The chain runs in this fixed order (never reordered):
 //!
 //! 1. DC blocker (one-pole high-pass, ~20 Hz)
 //! 2. NaN/Inf/denormal guard (non-finite -> 0.0, subnormals -> 0.0)
@@ -110,6 +109,8 @@ pub struct Chain {
     limiter: Limiter,
     meter: TruePeakMeter,
     volume: f32,
+    /// AGC enable flag (default true; protection stays on unless disabled).
+    agc_enabled: bool,
     /// Limiter ceiling requested by `set_ceiling`, applied at the top of the
     /// next `process_block` (never rebuilds state on the audio path).
     pending_ceiling_db: Option<f32>,
@@ -149,6 +150,7 @@ impl Chain {
             limiter: Limiter::new(sample_rate, channels, ceiling),
             meter: TruePeakMeter::new(sample_rate, channels),
             volume,
+            agc_enabled: true,
             pending_ceiling_db: None,
             dc_sum: 0.0,
             dc_count: 0,
@@ -163,6 +165,11 @@ impl Chain {
         } else {
             1.0
         };
+    }
+
+    /// Enable or disable the AGC stage (default enabled).
+    pub fn set_agc_enabled(&mut self, enabled: bool) {
+        self.agc_enabled = enabled;
     }
 
     /// Request a new limiter ceiling in dBTP (`-6.0..=0.0`).
@@ -200,7 +207,7 @@ impl Chain {
         }
         let channels = self.channels;
 
-        // Stages 1-2 in the mandated order (D8): NaN/Inf/denormal guard
+        // Stages 1-2 in the mandated order: NaN/Inf/denormal guard
         // FIRST, then the DC blocker. A non-finite sample must never reach
         // the IIR state; if one was present, reset that channel's state so
         // the filter cannot be poisoned.
@@ -228,7 +235,9 @@ impl Chain {
         let frame = ((self.rate_for_frames / 100) as usize).max(1) * channels;
         for chunk in samples.chunks_mut(frame) {
             // Stage 3: AGC (channel-linked loudness).
-            self.agc.process(chunk, channels);
+            if self.agc_enabled {
+                self.agc.process(chunk, channels);
+            }
 
             // Stage 4: manual volume.
             if self.volume != 1.0 {
@@ -469,7 +478,7 @@ fn weighted_ms_to_lufs(ms: f64) -> f32 {
     }
 }
 
-/// AGC timing per FR-4.2: attack 10–50 ms (fast downward), release
+/// AGC timing: attack 10–50 ms (fast downward), release
 /// 300–1000 ms (slow upward). The gain is slewed one step per 10 ms frame, so
 /// a full-range move spans 20 ms (attack) / 500 ms (release) — a ≥ 20 ms
 /// ramp with no click on a step.
@@ -845,9 +854,9 @@ struct TruePeakMeter {
 impl TruePeakMeter {
     fn new(sample_rate: u32, channels: usize) -> Self {
         Self {
-            // NFR-2 allows a 4x or 8x meter; 4x is half the CPU and detects
-            // the same inter-sample peaks on the EBU 3341 vector (-0.82 dBTP
-            // at both factors). The limiter itself stays 8x (D8).
+            // 4x is half the CPU of 8x and detects the same inter-sample
+            // peaks on the EBU 3341 vector (-0.82 dBTP at both factors).
+            // The limiter itself stays 8x.
             up: (0..channels)
                 .map(|_| truepeak::Upsampler::new(4, sample_rate).expect("supported rate"))
                 .collect(),
@@ -1133,7 +1142,7 @@ mod tests {
     }
 
     /// The AGC gain is slewed: a sudden loud step must not snap the gain in a
-    /// single 10 ms frame (FR-4.2 ramp >= 20 ms, no click).
+    /// single 10 ms frame (ramp >= 20 ms, no click).
     #[test]
     fn agc_gain_is_ramped() {
         let mut c = Chain::new(48_000, 1, -1.0, 100.0);

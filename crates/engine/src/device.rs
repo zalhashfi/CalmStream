@@ -12,10 +12,13 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
 
-/// Frames per 10 ms chunk at 48 kHz (the transport frame size).
-pub const CHUNK_FRAMES: usize = 480;
 /// Ring capacity in 10 ms chunks (2 s of buffering).
 pub const RING_CHUNKS: usize = 200;
+
+/// Frames in one 10 ms chunk at `rate` Hz (441 at 44.1 kHz, 480 at 48 kHz).
+pub fn chunk_frames(rate: u32) -> usize {
+    (rate / 100).max(1) as usize
+}
 
 /// Why a device operation failed.
 #[derive(Debug)]
@@ -143,38 +146,39 @@ pub fn select_index(names: &[String], query: &str) -> Option<usize> {
     lower.iter().position(|n| n.contains(&q))
 }
 
-/// Find an input device matching `query` (see [`select_index`]).
-pub fn find_input_device(query: &str) -> Result<cpal::Device, AudioError> {
-    let host = cpal::default_host();
-    let devices: Vec<cpal::Device> = host
-        .input_devices()
-        .map_err(|e| AudioError::Cpal(e.to_string()))?
-        .collect();
+/// Pick the device matching `query` from an iterator of devices.
+fn find_device(
+    devices: impl Iterator<Item = cpal::Device>,
+    query: &str,
+    kind: &str,
+) -> Result<cpal::Device, AudioError> {
+    let devices: Vec<cpal::Device> = devices.collect();
     let names: Vec<String> = devices.iter().map(|d| d.to_string()).collect();
     let idx = select_index(&names, query).ok_or_else(|| {
         AudioError::Cpal(format!(
-            "no input device matches `{query}` (available: {})",
+            "no {kind} device matches `{query}` (available: {})",
             names.join(", ")
         ))
     })?;
     Ok(devices[idx].clone())
 }
 
+/// Find an input device matching `query` (see [`select_index`]).
+pub fn find_input_device(query: &str) -> Result<cpal::Device, AudioError> {
+    let host = cpal::default_host();
+    let devices = host
+        .input_devices()
+        .map_err(|e| AudioError::Cpal(e.to_string()))?;
+    find_device(devices, query, "input")
+}
+
 /// Find an output device matching `query` (see [`select_index`]).
 pub fn find_output_device(query: &str) -> Result<cpal::Device, AudioError> {
     let host = cpal::default_host();
-    let devices: Vec<cpal::Device> = host
+    let devices = host
         .output_devices()
-        .map_err(|e| AudioError::Cpal(e.to_string()))?
-        .collect();
-    let names: Vec<String> = devices.iter().map(|d| d.to_string()).collect();
-    let idx = select_index(&names, query).ok_or_else(|| {
-        AudioError::Cpal(format!(
-            "no output device matches `{query}` (available: {})",
-            names.join(", ")
-        ))
-    })?;
-    Ok(devices[idx].clone())
+        .map_err(|e| AudioError::Cpal(e.to_string()))?;
+    find_device(devices, query, "output")
 }
 
 /// Open an input device (`query = None` → default) with its native rate.
@@ -195,7 +199,7 @@ pub fn open_input(
         .default_input_config()
         .map_err(|e| AudioError::Cpal(e.to_string()))?;
     let mut cfg = supported.config();
-    cfg.buffer_size = cpal::BufferSize::Fixed((cfg.sample_rate / 100).max(1));
+    cfg.buffer_size = cpal::BufferSize::Fixed(chunk_frames(cfg.sample_rate) as u32);
     Ok((dev, cfg, supported.sample_format()))
 }
 
@@ -216,7 +220,7 @@ pub fn open_output(
         .default_output_config()
         .map_err(|e| AudioError::Cpal(e.to_string()))?;
     let mut cfg = supported.config();
-    cfg.buffer_size = cpal::BufferSize::Fixed((cfg.sample_rate / 100).max(1));
+    cfg.buffer_size = cpal::BufferSize::Fixed(chunk_frames(cfg.sample_rate) as u32);
     Ok((dev, cfg, supported.sample_format()))
 }
 
@@ -241,8 +245,9 @@ where
 /// Build a capture stream that pushes fixed 10 ms chunks into `producer`.
 ///
 /// `channels` is the interleaved channel count of `config`; the chunk size is
-/// `CHUNK_FRAMES * channels`. The callback never allocates or locks: it fills
-/// a stack scratch buffer and pushes full chunks into the SPSC ring.
+/// one 10 ms period at the device's native rate × channels. The callback
+/// never allocates or locks: it fills a preallocated scratch buffer and
+/// pushes full chunks into the SPSC ring.
 pub fn build_capture_stream<T>(
     device: &cpal::Device,
     config: &StreamConfig,
@@ -253,8 +258,7 @@ where
     T: SizedSample + Send + 'static + cpal::Sample,
     f32: FromSample<T>,
 {
-    // 10 ms chunk at the device's native rate (441 at 44.1 kHz, 480 at 48 kHz).
-    let chunk_frames = (config.sample_rate / 100).max(1) as usize;
+    let chunk_frames = chunk_frames(config.sample_rate);
     let chunk_len = chunk_frames * channels;
     let mut scratch = vec![0.0f32; chunk_len];
     let mut filled = 0usize;

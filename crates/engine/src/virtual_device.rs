@@ -1,4 +1,4 @@
-//! Virtual PulseAudio devices via `pactl` (FR-6.1).
+//! Virtual PulseAudio devices via `pactl`.
 //!
 //! Creates a null sink (`calmstream_output`, description "CalmStream Output")
 //! that captures "system audio" and a virtual microphone pair (feed sink
@@ -19,7 +19,8 @@ use std::process::Command;
 pub const OUTPUT_SINK: &str = "calmstream_output";
 /// Description of the output sink.
 ///
-/// FR-6.1 asks for "CalmStream Output", but PulseAudio 16.1 modargs split
+/// The sink description would ideally be "CalmStream Output", but PulseAudio
+/// 16.1 modargs split
 /// `sink_properties` on whitespace, so a space in the description cannot be
 /// passed through `pactl load-module` (verified: quoted/escaped forms all
 /// fail with "Module initialization failed"). Underscore is the closest

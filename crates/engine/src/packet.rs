@@ -61,6 +61,8 @@ pub enum Reject {
     Size,
     /// Session mismatch.
     Session,
+    /// Packet arrived from a different peer than the pinned one.
+    Peer,
     /// Sequence jump beyond the allowed window (rejoined/reordered stream).
     SeqJump,
 }
@@ -194,10 +196,20 @@ impl SeqCounter {
 /// control path stays dependency-free).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Control {
-    Hello { name: String },
+    Hello {
+        name: String,
+    },
     Ready,
     Bye,
-    Report { loss_permille: u16, jitter_ms: u16 },
+    Report {
+        loss_permille: u16,
+        jitter_ms: u16,
+        underruns: u16,
+        playout_ms: u16,
+        /// Latency breakdown: `[buffer_ms, lookahead_ms]`.
+        delay_parts: [u16; 2],
+        thermal_guard_active: bool,
+    },
 }
 
 impl Control {
@@ -215,10 +227,19 @@ impl Control {
             Self::Report {
                 loss_permille,
                 jitter_ms,
+                underruns,
+                playout_ms,
+                delay_parts,
+                thermal_guard_active,
             } => {
                 v.push(3);
                 v.extend_from_slice(&loss_permille.to_le_bytes());
                 v.extend_from_slice(&jitter_ms.to_le_bytes());
+                v.extend_from_slice(&underruns.to_le_bytes());
+                v.extend_from_slice(&playout_ms.to_le_bytes());
+                v.extend_from_slice(&delay_parts[0].to_le_bytes());
+                v.extend_from_slice(&delay_parts[1].to_le_bytes());
+                v.push(u8::from(*thermal_guard_active));
             }
         }
         v
@@ -237,6 +258,13 @@ impl Control {
             3 => Some(Self::Report {
                 loss_permille: u16::from_le_bytes(rest.get(..2)?.try_into().ok()?),
                 jitter_ms: u16::from_le_bytes(rest.get(2..4)?.try_into().ok()?),
+                underruns: u16::from_le_bytes(rest.get(4..6)?.try_into().ok()?),
+                playout_ms: u16::from_le_bytes(rest.get(6..8)?.try_into().ok()?),
+                delay_parts: [
+                    u16::from_le_bytes(rest.get(8..10)?.try_into().ok()?),
+                    u16::from_le_bytes(rest.get(10..12)?.try_into().ok()?),
+                ],
+                thermal_guard_active: *rest.get(12)? != 0,
             }),
             _ => None,
         }
@@ -346,6 +374,10 @@ mod tests {
             Control::Report {
                 loss_permille: 12,
                 jitter_ms: 4,
+                underruns: 1,
+                playout_ms: 30,
+                delay_parts: [30, 5],
+                thermal_guard_active: true,
             },
         ] {
             let bytes = msg.encode();

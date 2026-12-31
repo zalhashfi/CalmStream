@@ -1,9 +1,9 @@
 //! Single-port UDP transport: one socket carries audio and control packets,
 //! multiplexed by [`crate::packet`].
 //!
-//! This is the socket layer only — capture/Opus are layered on top when the
-//! host has `cmake`/`pkg-config`. It is exercisable end-to-end on localhost
-//! without audio hardware, which is what the M1 transport spike needs first.
+//! This is the socket layer only — capture/Opus are layered on top by
+//! [`crate::pipeline`]. It is exercisable end-to-end on localhost without
+//! audio hardware.
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
@@ -79,12 +79,18 @@ impl Transport {
         self.socket.send_to(&buf[..n], peer)
     }
 
-    /// Send a control message to the peer.
+    /// Send a control message to the peer. Receiver reports travel as
+    /// [`PacketKind::Report`]; every other control message is
+    /// [`PacketKind::Control`].
     pub fn send_control(&mut self, msg: &Control) -> io::Result<usize> {
         let peer = self.peer.ok_or_else(|| io::Error::other("no peer"))?;
+        let kind = match msg {
+            Control::Report { .. } => PacketKind::Report,
+            _ => PacketKind::Control,
+        };
         let body = msg.encode();
         let mut buf = [0u8; packet::MAX_PACKET];
-        let n = packet::encode(PacketKind::Control, self.session, 0, &body, &mut buf);
+        let n = packet::encode(kind, self.session, 0, &body, &mut buf);
         self.socket.send_to(&buf[..n], peer)
     }
 
@@ -106,9 +112,18 @@ impl Transport {
         let datagram = &buf[..len];
         match packet::decode(datagram, self.session) {
             Ok(p) => {
-                // Any accepted packet establishes the peer, so a receiver can
-                // send reports back to the sender without extra handshake.
-                self.peer = Some(from);
+                // Peer pinning: the sender sets the peer up front; a receiver
+                // pins it on the first accepted packet. Packets from any other
+                // address are rejected so a LAN host cannot inject audio,
+                // forge Bye, or poison the bitrate feedback.
+                match self.peer {
+                    None => self.peer = Some(from),
+                    Some(peer) if peer == from => {}
+                    Some(_) => {
+                        self.last_reject = Some(Reject::Peer);
+                        return Ok(None);
+                    }
+                }
                 // Only audio is sequenced. Control/report packets carry
                 // seq 0 and are idempotent, so they must never advance the
                 // gate (or be dropped by it).
@@ -202,6 +217,56 @@ mod tests {
         let mut out = [0u8; 16];
         assert!(b.recv(&mut out).unwrap().is_none());
         assert_eq!(b.last_reject(), Some(Reject::Session));
+    }
+
+    #[test]
+    fn peer_is_pinned_to_the_first_accepted_sender() {
+        // Receiver with no preset peer: pins the first sender and then drops
+        // packets from a different source address.
+        let mut r = Transport::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 0xBB00).unwrap();
+        let mut a = Transport::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 0xBB00).unwrap();
+        let mut c = Transport::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 0xBB00).unwrap();
+        let r_addr = r.local_addr().unwrap();
+        a.set_peer(Some(r_addr));
+        c.set_peer(Some(r_addr));
+        a.send_audio(&[1, 2, 3]).unwrap();
+        let mut out = [0u8; 64];
+        let h = r.recv(&mut out).unwrap().expect("first sender accepted");
+        assert_eq!(h.kind, PacketKind::Audio);
+        // A second host on the same session is now rejected.
+        c.send_audio(&[9, 9, 9]).unwrap();
+        assert!(r.recv(&mut out).unwrap().is_none());
+        assert_eq!(r.last_reject(), Some(Reject::Peer));
+        // The pinned peer still gets through.
+        a.send_audio(&[4, 5, 6]).unwrap();
+        let h = r.recv(&mut out).unwrap().expect("pinned peer accepted");
+        assert_eq!(h.kind, PacketKind::Audio);
+        assert_eq!(&out[..3], &[4, 5, 6]);
+    }
+
+    #[test]
+    fn report_travels_as_report_packet_kind() {
+        let (mut a, mut b) = pair();
+        a.send_control(&Control::Report {
+            loss_permille: 5,
+            jitter_ms: 2,
+            underruns: 0,
+            playout_ms: 30,
+            delay_parts: [30, 5],
+            thermal_guard_active: false,
+        })
+        .unwrap();
+        let mut out = [0u8; 64];
+        let h = b.recv(&mut out).unwrap().expect("report arrives");
+        assert_eq!(h.kind, PacketKind::Report);
+        let n = b.last_body_len();
+        assert!(matches!(
+            Control::decode(&out[..n]),
+            Some(Control::Report {
+                loss_permille: 5,
+                ..
+            })
+        ));
     }
 
     #[test]

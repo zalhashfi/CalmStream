@@ -5,7 +5,7 @@
 //! either the payload, a duplicate/old marker, or a gap that the caller fills
 //! with PLC (1–3 frames) and a cosine fade for longer losses.
 //!
-//! Design constraints from `.planning/ROADMAP.md` M1:
+//! Design constraints:
 //! - 256 slots, wrapping `u32` arithmetic (no unbounded growth);
 //! - preallocated — `push`/`pop` do not allocate (audio thread safe);
 //! - two latency profiles: LAN cable (≤ 45–60 ms) and Wi-Fi stable
@@ -54,7 +54,7 @@ struct Slot {
     data: [u8; MAX_PAYLOAD],
 }
 
-const MAX_PAYLOAD: usize = 1200;
+const MAX_PAYLOAD: usize = crate::packet::MAX_BODY;
 
 impl Default for Slot {
     fn default() -> Self {
@@ -84,6 +84,9 @@ pub struct JitterBuffer {
     /// Loss accounting: gaps and packets seen.
     packets: u64,
     losses: u64,
+    /// Interval accounting since the last receiver report.
+    interval_packets: u64,
+    interval_losses: u64,
     /// Last gap length reported (for PLC fade decisions).
     last_gap: u32,
 }
@@ -99,6 +102,8 @@ impl JitterBuffer {
             start_delay: profile.start_delay_frames(),
             packets: 0,
             losses: 0,
+            interval_packets: 0,
+            interval_losses: 0,
             last_gap: 0,
         }
     }
@@ -129,6 +134,7 @@ impl JitterBuffer {
         slot.valid = true;
         slot.data[..payload.len()].copy_from_slice(payload);
         self.packets += 1;
+        self.interval_packets += 1;
         self.buffered = self.buffered.saturating_add(1);
         self.highest = Some(match self.highest {
             Some(h) => {
@@ -171,6 +177,7 @@ impl JitterBuffer {
             Some(n)
         } else {
             self.losses += 1;
+            self.interval_losses += 1;
             self.last_gap = self.last_gap.saturating_add(1);
             None
         }
@@ -191,13 +198,27 @@ impl JitterBuffer {
         (self.packets, self.losses)
     }
 
-    /// Loss in per-mille for the receiver report.
+    /// Cumulative loss in per-mille since creation.
     pub fn loss_permille(&self) -> u16 {
         let total = self.packets + self.losses;
         if total == 0 {
             return 0;
         }
         ((self.losses * 1000) / total) as u16
+    }
+
+    /// Loss in per-mille over the interval since the last call, then resets
+    /// the interval counters. Used for the once-per-second receiver report so
+    /// the sender can recover after an early loss burst.
+    pub fn interval_loss_permille(&mut self) -> u16 {
+        let total = self.interval_packets + self.interval_losses;
+        let loss = self.interval_losses;
+        self.interval_packets = 0;
+        self.interval_losses = 0;
+        if total == 0 {
+            return 0;
+        }
+        ((loss * 1000) / total) as u16
     }
 }
 
@@ -340,6 +361,23 @@ mod tests {
         assert_eq!(out[0], 6);
         assert_eq!(jb.pop(&mut out), Some(9));
         assert_eq!(out[0], 7);
+    }
+
+    #[test]
+    fn interval_loss_resets_after_each_report() {
+        let mut jb = JitterBuffer::new(LatencyProfile::LanCable);
+        jb.push(0, &[0]);
+        jb.push(2, &[2]);
+        let mut out = [0u8; 8];
+        assert_eq!(jb.pop(&mut out), Some(1));
+        assert_eq!(jb.pop(&mut out), None, "gap for seq 1");
+        assert_eq!(jb.pop(&mut out), Some(1));
+        // 2 packets, 1 loss => 333 permille in this interval.
+        assert_eq!(jb.interval_loss_permille(), 333);
+        // No traffic in the next interval: 0, so the sender can step up.
+        assert_eq!(jb.interval_loss_permille(), 0);
+        // Cumulative counter is unchanged by interval reports.
+        assert_eq!(jb.loss_permille(), 333);
     }
 
     #[test]

@@ -1,1 +1,10 @@
 /target
+# internal planning artifacts (never public)
+.planning/
+.omp/
+.orca/
+# agent/guide files (local only)
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.github/
